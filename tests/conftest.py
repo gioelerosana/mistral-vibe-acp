@@ -34,7 +34,7 @@ def vibe(tmp_path: Path, workspace: Path):
     servers: list[FakeLLM] = []
     pools: list[VibePool] = []
 
-    def make(script: list[dict], **client_kwargs):
+    def make(script: list[dict], extra_env: dict | None = None, **client_kwargs):
         server = FakeLLM(script, tmp_path / f"requests-{len(servers)}.jsonl").start()
         servers.append(server)
         pool = VibePool(idle_seconds=30)
@@ -48,12 +48,14 @@ def vibe(tmp_path: Path, workspace: Path):
             "VIBE_PROVIDERS": json.dumps([{"name": "fake", "api_base": server.base_url, "backend": "generic",
                                            "api_key_env_var": "FAKE_LLM_KEY"}]),
             "VIBE_MODELS": json.dumps([
-                {"name": "fake-model", "provider": "fake", "alias": "fake"},
+                {"name": "fake-model", "provider": "fake", "alias": "fake", "thinking": "high",
+                 "thinking_levels": ["off", "low", "medium", "high"]},
                 {"name": "fake-model-2", "provider": "fake", "alias": "fake-two"},
             ]),
             "VIBE_ACTIVE_MODEL": "fake",
             "FAKE_LLM_KEY": "test",
         })
+        env.update(extra_env or {})
         client = VibeBridgeClient(pool=pool, env_factory=lambda: dict(env), acp_cwd=str(workspace), **client_kwargs)
         client.vibe_home = vibe_home
         return client, server

@@ -4,6 +4,11 @@ Starting Vibe costs ~2-3 s; a new ACP session on a running process costs a fract
 that, and one process serves concurrent sessions. So the process stays up between
 Hermes requests (each request still gets its own fresh session, so no conversation
 state is shared) and is stopped after it has been idle for a while.
+
+A warm process keeps what it read at start: Vibe's code, the sign-in, the config. Each lease
+compares the install fingerprint (see ``config.install_fingerprint``) with the one the process
+started from; a stale process is retired: new requests go to a fresh one, and the old one is
+stopped once its running turns have finished.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import Any
 
 from .config import MIN_VIBE_VERSION, INSTALL_HINT
 from .rpc import VibeConnection
@@ -24,7 +30,9 @@ from .rpc import VibeConnection
 logger = logging.getLogger("hermes.mistral_vibe_acp")
 
 DEFAULT_IDLE_SECONDS = 600.0
-DEFAULT_MAX_PROCESSES = 3
+#: One per model in use (a non-default thinking level is a process of its own). A process with its
+#: helper takes about 270 MB.
+DEFAULT_MAX_PROCESSES = 4
 
 
 def launch_key(argv: Sequence[str], env: Mapping[str, str], cwd: str | None) -> str:
@@ -40,6 +48,8 @@ class _Slot:
     conn: VibeConnection
     active: int = 0
     last_used: float = field(default_factory=time.monotonic)
+    fingerprint: Any = None
+    retired: bool = False
 
 
 class VibePool:
@@ -53,11 +63,12 @@ class VibePool:
         self._lock = threading.Lock()
         self._slots: dict[str, _Slot] = {}
         self._starting: dict[str, threading.Event] = {}
+        self._retired: list[_Slot] = []  # stale processes still finishing a turn
         self._reaper: threading.Timer | None = None
 
     @contextmanager
     def lease(self, argv: Sequence[str], env: Mapping[str, str], *, cwd: str | None, timeout: float,
-              warm: bool = True) -> Iterator[VibeConnection]:
+              warm: bool = True, fingerprint: Any = None) -> Iterator[VibeConnection]:
         if not warm:
             conn = self._spawn(argv, env, cwd, timeout)
             try:
@@ -66,7 +77,7 @@ class VibePool:
                 conn.close()
             return
         key = launch_key(argv, env, cwd)
-        slot = self._acquire(key, argv, env, cwd, timeout)
+        slot = self._acquire(key, argv, env, cwd, timeout, fingerprint)
         try:
             yield slot.conn
         finally:
@@ -75,7 +86,18 @@ class VibePool:
                 slot.last_used = time.monotonic()
                 if not slot.conn.alive and self._slots.get(key) is slot:
                     del self._slots[key]
+                finished = slot.retired and slot.active == 0
+                if finished and slot in self._retired:
+                    self._retired.remove(slot)
+            if finished:
+                self._stop(slot.conn, "replaced by a fresh one")
             self._schedule_reap()
+
+    def is_warm(self, argv: Sequence[str], env: Mapping[str, str], *, cwd: str | None) -> bool:
+        """Whether a live process already serves this launch configuration."""
+        with self._lock:
+            slot = self._slots.get(launch_key(argv, env, cwd))
+            return slot is not None and slot.conn.alive
 
     def discard(self, conn: VibeConnection) -> None:
         """Stop a connection that misbehaved so the next lease starts a fresh process."""
@@ -87,7 +109,8 @@ class VibePool:
 
     def close(self) -> None:
         with self._lock:
-            slots, self._slots = list(self._slots.values()), {}
+            slots, self._slots = [*self._slots.values(), *self._retired], {}
+            self._retired = []
             if self._reaper is not None:
                 self._reaper.cancel()
                 self._reaper = None
@@ -106,17 +129,33 @@ class VibePool:
                 f"{'.'.join(map(str, MIN_VIBE_VERSION))} or newer). {INSTALL_HINT}")
         return conn
 
+    def _stop(self, conn: VibeConnection, why: str) -> None:
+        logger.info("Stopping Mistral Vibe ACP process (pid %s): %s", conn.pid, why)
+        conn.close()
+
     def _acquire(self, key: str, argv: Sequence[str], env: Mapping[str, str], cwd: str | None,
-                 timeout: float) -> _Slot:
+                 timeout: float, fingerprint: Any = None) -> _Slot:
         deadline = time.monotonic() + timeout
         while True:
+            stale: VibeConnection | None = None
             with self._lock:
                 slot = self._slots.get(key)
-                if slot is not None and slot.conn.alive:
+                if (slot is not None and slot.conn.alive and fingerprint is not None
+                        and slot.fingerprint is not None and slot.fingerprint != fingerprint):
+                    # Vibe was upgraded, signed in again or reconfigured since this process started.
+                    del self._slots[key]
+                    slot.retired = True
+                    logger.info("Mistral Vibe changed on disk; replacing warm process (pid %s)", slot.conn.pid)
+                    if slot.active == 0:
+                        stale = slot.conn
+                    else:
+                        self._retired.append(slot)
+                    slot = None
+                elif slot is not None and slot.conn.alive:
                     slot.active += 1
                     slot.last_used = time.monotonic()
                     return slot
-                if slot is not None:
+                elif slot is not None:
                     del self._slots[key]
                 starting = self._starting.get(key)
                 if starting is None:
@@ -124,6 +163,8 @@ class VibePool:
                     owner = True
                 else:
                     owner = False
+            if stale is not None:
+                self._stop(stale, "replaced by a fresh one")
             if not owner:
                 # Another thread is starting this process: wait for it instead of starting a second one.
                 remaining = deadline - time.monotonic()
@@ -133,7 +174,7 @@ class VibePool:
             try:
                 conn = self._spawn(argv, env, cwd, max(1.0, deadline - time.monotonic()))
                 with self._lock:
-                    slot = self._slots[key] = _Slot(conn, active=1)
+                    slot = self._slots[key] = _Slot(conn, active=1, fingerprint=fingerprint)
                     evicted = self._evict_locked()
                 for old in evicted:
                     old.close()
@@ -170,8 +211,7 @@ class VibePool:
                     del self._slots[key]
                     stale.append(slot.conn)
         for conn in stale:
-            logger.info("Stopping idle Mistral Vibe ACP process (pid %s)", conn.pid)
-            conn.close()
+            self._stop(conn, "idle")
         self._schedule_reap()
 
 

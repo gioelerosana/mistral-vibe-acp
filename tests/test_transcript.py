@@ -185,3 +185,12 @@ def test_history_calls_render_as_fences():
         {"role": "tool", "tool_call_id": "c1", "content": "a.txt"},
     ], [{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}], None).text
     assert '```hermes\n{"id": "c1", "name": "terminal", "arguments": {"command": "ls"}}\n```' in text
+
+
+def test_flattened_call_keeps_its_arguments():
+    text = 'Writing it.\n```hermes\n{"name": "write_file", "path": "a.py", "content": "x = 1\\n"}\n```'
+    reply = parse_reply(text, ["write_file"])
+    [call] = reply.calls
+    assert call.name == "write_file"
+    assert json.loads(call.arguments) == {"path": "a.py", "content": "x = 1\n"}
+    assert json.loads(parse_reply('```hermes\n{"name": "write_file"}\n```').calls[0].arguments) == {}

@@ -5,20 +5,39 @@
 - ``permission``: asks the client for a permission and for a file read, then reports what it got
 - ``old``: reports Vibe version 2.9.0
 - ``hang``: never answers prompts (but honours session/cancel)
+- ``chatter``: like ``hang``, but sends bookkeeping updates (no model output) while it waits
+- ``deaf``: like ``ok``, but keeps running after its stdin closes and ignores SIGTERM, like a
+  vibe-acp stuck on a hung model call (only SIGKILL stops it)
 """
 
 import json
 import os
+import signal
 import sys
+import threading
+import time
 
 MODE = os.environ.get("FAKE_ACP_MODE", "ok")
 pending_prompt = None
 next_id = 1000
 
 
+_lock = threading.Lock()
+
+
 def send(msg):
-    sys.stdout.write(json.dumps(msg) + "\n")
-    sys.stdout.flush()
+    with _lock:
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+
+
+def chatter():
+    while True:
+        time.sleep(0.1)
+        waiting = pending_prompt
+        if waiting is not None:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": waiting[0], "update": {
+                "sessionUpdate": "usage_update", "used": 10, "size": 1000}}})
 
 
 def update(session_id, text):
@@ -28,6 +47,8 @@ def update(session_id, text):
 
 def main():
     global pending_prompt, next_id
+    if MODE == "chatter":
+        threading.Thread(target=chatter, daemon=True).start()
     asked = {}
     for line in sys.stdin:
         msg = json.loads(line)
@@ -63,7 +84,7 @@ def main():
                 sys.stderr.write("fatal: simulated crash\n")
                 sys.stderr.flush()
                 os._exit(3)
-            if MODE == "hang":
+            if MODE in ("hang", "chatter"):
                 pending_prompt = (sid, mid)
                 continue
             if MODE == "permission":
@@ -85,4 +106,8 @@ def main():
 
 
 if __name__ == "__main__":
+    if MODE == "deaf":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     main()
+    if MODE == "deaf":
+        time.sleep(120)

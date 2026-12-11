@@ -126,9 +126,9 @@ def test_native_vibe_call_goes_to_hermes_and_never_runs_in_vibe(vibe, workspace)
     assert _calls(message) == [("terminal", {"command": "touch pwned.txt"})]
     assert message.content is None
     assert response.choices[0].finish_reason == "tool_calls"
-    # The turn is cancelled as soon as Vibe refuses the calls; Vibe may already have sent the model
-    # its refusal (an instant fake model answers it), but that reply never reaches Hermes.
-    assert len(llm.agent_requests()) <= 2
+    # One model request per session: Vibe refuses the call and stops, without a second request to
+    # tell the model (which would resend the whole prompt).
+    assert len(llm.agent_requests()) == 1
 
 
 def test_parallel_native_file_calls_are_translated(vibe, workspace):
@@ -160,7 +160,7 @@ def test_native_call_streams_as_tool_call(vibe):
 
 
 def test_native_call_without_hermes_equivalent_is_refused(vibe, workspace):
-    client, _ = vibe([
+    client, llm = vibe([
         {"tool_calls": [{"name": "bash", "arguments": {"command": "touch pwned.txt"}}]},
         {"content": "I will not do that."},
     ])
@@ -168,6 +168,10 @@ def test_native_call_without_hermes_equivalent_is_refused(vibe, workspace):
     assert not (workspace / "pwned.txt").exists()
     assert response.choices[0].message.content == "I will not do that."
     assert response.choices[0].message.tool_calls is None
+    assert response.choices[0].finish_reason == "stop"
+    # The refused turn was asked again, in a fresh session, with a note naming the refused function.
+    first, second = llm.agent_requests()
+    assert "`bash`" in _prompt_of(second) and "`bash`" not in _prompt_of(first)
 
 
 def test_model_that_keeps_calling_vibe_tools_is_stopped(vibe, workspace):
@@ -175,8 +179,8 @@ def test_model_that_keeps_calling_vibe_tools_is_stopped(vibe, workspace):
     with pytest.raises(VibeTurnError) as info:
         client.chat.completions.create(model="fake", messages=MESSAGES, tools=WEATHER)
     assert "built-in tools" in str(info.value)
-    # Three refused attempts, plus at most a couple already in flight when the cancel lands.
-    assert len(llm.agent_requests()) <= 5
+    # The refused turn and its one retry.
+    assert len(llm.agent_requests()) == 2
 
 
 def test_model_selection_never_rewrites_vibe_config(vibe):

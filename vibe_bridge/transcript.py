@@ -253,6 +253,9 @@ def _decode_object(text: str, pos: int) -> tuple[Any, int] | None:
     return value, end
 
 
+_CALL_KEYS = frozenset({"name", "id", "call_id", "type", "tool", "tool_name", "function"})
+
+
 def _normalize_call(obj: Any) -> tuple[str | None, str, str] | None:
     """``(id, name, arguments_json)`` from the call shapes models write, or None."""
     if not isinstance(obj, Mapping):
@@ -262,7 +265,13 @@ def _normalize_call(obj: Any) -> tuple[str | None, str, str] | None:
     name = source.get("name") or obj.get("tool") or obj.get("tool_name")
     if not isinstance(name, str) or not name.strip():
         return None
-    args = next((source[k] for k in ("arguments", "parameters", "args", "input") if k in source), {})
+    keys = ("arguments", "parameters", "args", "input")
+    if any(k in source for k in keys):
+        args = next(source[k] for k in keys if k in source)
+    else:
+        # A flattened call, {"name": "write_file", "path": ..., "content": ...}: the other keys are
+        # the arguments (seen from GLM on long write_file calls).
+        args = {k: v for k, v in source.items() if k not in _CALL_KEYS}
     if isinstance(args, str):
         text = args.strip() or "{}"
         try:

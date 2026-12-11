@@ -28,6 +28,49 @@ hermes plugins install gioelerosana/mistral-vibe-acp --enable
 
 Or copy this directory to `$HERMES_HOME/plugins/mistral-vibe-acp/` (default `~/.hermes/plugins/`).
 
+### Hermes in Docker
+
+`vibe-acp` has to run inside the Hermes container, next to the gateway. In the official
+`nousresearch/hermes-agent` image Hermes runs as `hermes` (uid 10000). Its home and `HERMES_HOME`
+are `/opt/data`, the volume that survives the container being recreated. `/opt/data/.local/bin` is
+already on `PATH`. So install Vibe and its login into that volume, as that user:
+
+```sh
+# 1. uv and Vibe, into /opt/data/.local (vibe-acp lands in /opt/data/.local/bin, already on PATH)
+docker exec -u 10000 hermes sh -c 'curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh'
+docker exec -u 10000 hermes /opt/data/.local/bin/uv tool install mistral-vibe
+
+# 2. The Vibe login, in /opt/data/.vibe: either sign in inside the container ...
+docker exec -it -u 10000 hermes vibe --setup
+# ... or copy your existing login (only .env and config.toml, readable by uid 10000 alone)
+docker exec -u 10000 hermes mkdir -p /opt/data/.vibe
+docker cp ~/.vibe/.env hermes:/opt/data/.vibe/.env
+docker cp ~/.vibe/config.toml hermes:/opt/data/.vibe/config.toml
+docker exec hermes sh -c 'chown -R 10000:10000 /opt/data/.vibe && chmod 700 /opt/data/.vibe && chmod 600 /opt/data/.vibe/.env'
+
+# 3. Check, then install the plugin and restart the gateway
+docker exec -u 10000 hermes vibe -p "hi"
+docker exec -u 10000 hermes hermes plugins install gioelerosana/mistral-vibe-acp --enable
+docker restart hermes
+```
+
+Notes:
+
+- Do not bind-mount the host's Vibe install. A uv tool environment points at a Python interpreter
+  under the host user's home, which the container doesn't have. Mounting `~/.vibe` read-only doesn't
+  work either, because Vibe writes its logs there. A copied login is independent of the host's: run
+  `vibe --setup` again in both places if you change it.
+- Upgrade Vibe with `docker exec -u 10000 hermes /opt/data/.local/bin/uv tool upgrade mistral-vibe`.
+  The warm processes pick up the new version on their own (see [Updates and restarts](#updates-and-restarts)).
+- If your stack injects a `MISTRAL_API_KEY` into Hermes, the plugin keeps it away from Vibe, so Vibe
+  still bills your Vibe login. Set `HERMES_VIBE_KEEP_MISTRAL_API_KEY=1` to have Vibe use that key
+  instead.
+- If `vibe-acp` is elsewhere, set `HERMES_VIBE_ACP_COMMAND` to its absolute path. If the login is
+  elsewhere, set `VIBE_HOME`. Set these and the other `HERMES_VIBE_*` variables in the container's
+  environment (the `environment:` block in compose).
+- Each warm process uses about 270 MB. Lower `HERMES_VIBE_MAX_PROCESSES` if the container has a
+  tight memory limit.
+
 ## Use
 
 ```sh
@@ -47,7 +90,29 @@ the model empty, or set it to `mistral-vibe-acp`, to use Vibe's default model. T
 resolves the shortcuts `large`, `glm`, `glm-flash` and `deepseek`.
 
 The context window Hermes plans for is the one Vibe enforces for that model, read from Vibe when the
-session opens (no inference). The thinking level is the one set for the model in your Vibe config.
+session opens (no inference).
+
+### Thinking level
+
+Hermes's reasoning effort (`/reasoning`, `agent.reasoning_effort` in `config.yaml`, or the setup
+picker) picks the model's thinking level for each request. Without one, the model runs at the level
+set for it in your Vibe config. Each model accepts its own levels, read from Vibe. A request for a
+level the model lacks gets the nearest weaker one:
+
+| Hermes | Vibe level (first that the model has) |
+| --- | --- |
+| `none` | `off`, then the model's weakest level |
+| `minimal` | `minimal`, `off`, … |
+| `low` / `medium` / `high` | the same, else the next weaker one |
+| `xhigh` | `xhigh`, `high`, … |
+| `max` / `ultra` | `max`, `xhigh`, `high`, … |
+
+For example, `zai-glm-5-3` has `low`, `high` and `max`, so `medium` runs as `low`. When Mistral's API
+rejects a level the Vibe config lists (Mistral Large 4 refuses `off`), the plugin logs it once,
+retries at the model's default, and stops asking for that level.
+
+The level is never set through ACP, which would save it in `~/.vibe/config.toml`. It reaches Vibe
+as a `VIBE_MODELS` override, so each model and level pair runs in its own warm process.
 
 ## How it works
 
@@ -73,8 +138,14 @@ session opens (no inference). The thinking level is the one set for the model in
   are refused; a model that keeps trying is stopped after 3 attempts with a clear error. A permission
   request that gets through anyway is answered "reject".
 - **Warm processes, fresh sessions.** A `vibe-acp` process takes about 2.5 s to start, so processes
-  are kept warm and reused. Concurrent requests share a process. Each request gets its own ACP session, which is closed
-  afterwards.
+  are kept warm and reused. Concurrent requests share a process. Each request gets its own ACP session.
+  The next session is opened ahead of time and closed in the background, which takes about 0.3 s off
+  each request. Hermes asks for the context length when an agent starts, and the plugin uses that
+  moment to warm the model's process.
+- **One model request per Vibe turn.** Each session is limited to one model request (`max_turns`,
+  a session setting that Vibe does not save). Vibe used to spend a second, full-price request
+  reacting to its own refusal of a native tool call. A native call that Hermes can't run is refused,
+  and the model is asked once more, with a note that names Hermes's tools.
 - **One process per model.** In Vibe 3.x, the ACP `session/set_config_option` call (used to switch
   model or thinking level) saves the choice as your default in `~/.vibe/config.toml`. To avoid
   that, the model is chosen with `VIBE_ACTIVE_MODEL` when the process starts, and the plugin
@@ -83,7 +154,33 @@ session opens (no inference). The thinking level is the one set for the model in
 - **Errors map to HTTP-style codes** so Hermes's retry and fallback logic works: 401 when Vibe is
   logged out, 429 when rate limited, 404 ("model not found", so Hermes falls back instead of retrying)
   for an unknown model, 503 when the process died, 502 otherwise.
-  Cancelling a turn in Hermes sends `session/cancel`. A timeout throws away the stuck process.
+  Cancelling a turn in Hermes (Ctrl-C, `/stop`, a gateway interrupt) sends `session/cancel`. A
+  timeout throws away the stuck process.
+- **Stall watchdog.** If the model sends no output (text, thinking or tool calls) for
+  `HERMES_VIBE_STALL_SECONDS` (default 120), the plugin cancels the turn and raises a timeout. Hermes
+  retries it on a fresh session. Vibe's own bookkeeping updates do not count as output. The plugin
+  also sets Vibe's `api_timeout` and `api_stream_idle_timeout` to 60 s past that limit, unless you
+  set `VIBE_API_TIMEOUT` or `VIBE_API_STREAM_IDLE_TIMEOUT` yourself. Without the watchdog, a hung
+  call lasted until Hermes gave up (about 10 minutes). `0` turns the watchdog off. A native tool call
+  shows no output while the model writes it, so a call that takes longer than the limit to write is
+  cut off and retried. Raise the limit if that happens.
+
+## Updates and restarts
+
+| What changed | What to do |
+| --- | --- |
+| Vibe (`uv tool upgrade mistral-vibe`) | Nothing |
+| Vibe login (`~/.vibe/.env`) or `~/.vibe/config.toml` | Nothing |
+| This plugin's code | Restart Hermes and its gateway (`hermes gateway restart`, or restart the container) |
+
+Each warm process remembers the Vibe binary, package, login and config it started with. When one of
+them changes on disk, the next request starts a new process. A turn still running on the old process
+finishes first, then that process stops. Python cannot reload a plugin in place, so changes to this
+plugin need a restart. The plugin logs a warning once when it sees that its files changed.
+
+No process outlives Hermes. On exit the plugin stops its processes. If Hermes is killed, even by
+SIGKILL, `vibe-acp` sees its stdin close and exits. On Linux it also gets a parent-death signal,
+which covers a `vibe-acp` stuck on a hung API call.
 
 ## Environment
 
@@ -92,7 +189,8 @@ session opens (no inference). The thinking level is the one set for the model in
 | `HERMES_VIBE_ACP_COMMAND` | `vibe-acp` on `PATH`, then the uv tool directory | Command to start |
 | `HERMES_VIBE_ACP_ARGS` | – | Extra arguments (shell-split) |
 | `HERMES_VIBE_IDLE_SECONDS` | `600` | Stop a warm process after this long unused |
-| `HERMES_VIBE_MAX_PROCESSES` | `3` | Warm processes kept (one per model in use) |
+| `HERMES_VIBE_MAX_PROCESSES` | `4` | Warm processes kept (one per model and thinking level in use; about 270 MB each) |
+| `HERMES_VIBE_STALL_SECONDS` | `120` | Cancel and retry a turn after this long with no model output (`0`: off) |
 | `HERMES_VIBE_WARM` | `1` | `0` starts a process per request |
 | `HERMES_VIBE_PASS_ENV` | – | Extra variable names (comma-separated) to pass to Vibe |
 | `HERMES_VIBE_KEEP_MISTRAL_API_KEY` | `0` | `1` passes `MISTRAL_API_KEY` to Vibe |
@@ -108,8 +206,10 @@ Vibe uses its own login and does not bill a different key without you noticing.
   every request. Mistral's prompt cache usually covers most of a request (90–99% in testing).
 - Every Hermes request is a fresh Vibe session holding the whole conversation, so each request
   carries the full history (cached, as above).
-- If Mistral's API stalls, Vibe waits up to 5 minutes before it retries; the plugin does not cut
-  that short, because long native tool calls also produce no output while they are written.
+- A stalled model request costs up to `HERMES_VIBE_STALL_SECONDS` before Hermes retries it.
+- Vibe declares its own tools to the model anyway (they can't be removed), so a model sometimes
+  calls them. Those calls are translated or refused, as described above. They cost no extra model
+  requests, but the model's answer is shorter by those calls.
 - Usage counts in the usage limits of your Mistral plan, as Vibe would. Vibe's telemetry settings
   are left as you configured them.
 - Tool calls go through text, so a weak model can sometimes produce a malformed call. Malformed
@@ -129,6 +229,10 @@ python -m pytest tests
 - `tests/test_transcript.py` – prompt rendering and tool-call parsing, with fuzzing
 - `tests/test_config.py` – environment allowlist and agent profile
 - `tests/test_native.py` – mapping of Vibe tool calls onto Hermes tools
+- `tests/test_thinking.py` – reasoning effort to thinking level, per request
+- `tests/test_lifecycle.py` – stall watchdog, recycling after updates, no orphan processes, pre-warming
 
-The plugin logs one `Vibe turn:` line per request (`hermes.mistral_vibe_acp` logger) with the model
-requests Vibe made (`steps`; 2 or fewer is normal), calls handed to Hermes, and token counts.
+The plugin logs one `Vibe turn:` line per request (`hermes.mistral_vibe_acp` logger). The line gives
+the model, the thinking level and Vibe's step count (`steps`; 2 or fewer is normal). It also gives
+the calls handed to Hermes and the refused calls, tokens in, out and cached, and the time to open the
+session, to the first output and in total.

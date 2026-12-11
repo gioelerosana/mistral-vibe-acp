@@ -55,6 +55,17 @@ class MistralVibeACPClient(VibeBridgeClient):
         super().__init__(**kwargs)
 
 
+def _setup_reasoning_efforts(model: str) -> tuple[str, ...] | None:
+    """The thinking levels Vibe offers for ``model``, in Hermes' names, for ``hermes model``'s picker."""
+    try:
+        facts = MistralVibeACPClient().model_facts(model or None, timeout_seconds=30.0)
+    except Exception:  # noqa: BLE001 - the generic ladder
+        return None
+    if facts is None:
+        return None
+    return tuple("none" if level == "off" else level for level in facts.levels)
+
+
 class MistralVibeACPProfile(ProviderProfile):
     """``auth_type="external_process"``: Vibe keeps its own sign-in; Hermes stores no credential."""
 
@@ -63,6 +74,17 @@ class MistralVibeACPProfile(ProviderProfile):
 
     def create_client(self, **client_kwargs: Any) -> Any:
         return MistralVibeACPClient(**client_kwargs)
+
+    def build_api_kwargs_extras(self, *, reasoning_config: dict | None = None,
+                                **context: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Hermes' reasoning setting (``agent.reasoning_effort``, ``/reasoning``, per-model overrides)
+        as ``reasoning_effort`` for the client. Unset leaves the level in your Vibe config."""
+        if not isinstance(reasoning_config, dict):
+            return {}, {}
+        if reasoning_config.get("enabled") is False:
+            return {}, {"reasoning_effort": "none"}
+        effort = str(reasoning_config.get("effort") or "").strip()
+        return ({}, {"reasoning_effort": effort}) if effort else ({}, {})
 
     def setup_status(self, **kwargs: Any) -> dict[str, Any] | None:
         try:
@@ -98,9 +120,15 @@ class MistralVibeACPProfile(ProviderProfile):
         return rows or None
 
     def get_model_context_length(self, model: str) -> int | None:
-        """The window Vibe enforces for ``model`` (from the session it opens; no inference)."""
+        """The window Vibe enforces for ``model`` (from the session it opens; no inference).
+
+        Hermes asks for it when it sets up an agent, just before the first request: a process that
+        was stopped for being idle is started again in the background then.
+        """
         try:
-            return MistralVibeACPClient().context_length(model or None, timeout_seconds=30.0)
+            client = MistralVibeACPClient()
+            client.prewarm(model or None)
+            return client.context_length(model or None, timeout_seconds=30.0)
         except Exception as exc:  # noqa: BLE001 - Hermes falls back to its own default
             logger.debug("Mistral Vibe context length for %r unavailable: %s", model, exc)
             return None
@@ -131,6 +159,7 @@ register_provider(MistralVibeACPProfile(
     supports_streaming=True,
     fallback_models=_config.FALLBACK_MODELS,
     model_aliases=dict(_config.MODEL_ALIASES),
+    setup_reasoning_efforts=_setup_reasoning_efforts,
 ))
 
 __all__ = ["MistralVibeACPClient", "MistralVibeACPProfile", "PLACEHOLDER_MODEL", "PROVIDER_NAME"]

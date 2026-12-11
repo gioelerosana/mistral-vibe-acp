@@ -1,7 +1,8 @@
 """A scripted OpenAI-compatible chat server, used to drive a real ``vibe-acp`` without Mistral.
 
 Each POST to ``/v1/chat/completions`` is logged as one JSON line and answered with the next
-entry of the script (``{"content": str, "reasoning": str, "tool_calls": [...], "delay": float}``);
+entry of the script (``{"content": str, "reasoning": str, "tool_calls": [...], "delay": float,
+"stall": float}``: ``delay`` waits before the response starts, ``stall`` pauses after its first chunk);
 the last entry repeats once the script runs out.
 """
 
@@ -95,8 +96,11 @@ class FakeLLM:
                              "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
                     if with_usage:
                         chunk["usage"] = usage
-                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
-                    self.wfile.flush()
+                    try:
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                        self.wfile.flush()
+                    except OSError:  # the client gave up on this response (stall tests)
+                        pass
 
                 if reasoning := entry.get("reasoning"):
                     send({"role": "assistant", "reasoning_content": reasoning})
@@ -105,6 +109,8 @@ class FakeLLM:
                 for i in range(0, len(content), step):
                     send({"role": "assistant", "content": content[i:i + step]})
                     time.sleep(entry.get("chunk_delay", 0.005))
+                    if i == 0 and entry.get("stall"):
+                        time.sleep(entry["stall"])
                 if calls := entry.get("tool_calls"):
                     send({"role": "assistant", "tool_calls": [
                         {"index": i, "id": c.get("id", f"call_{i}"), "type": "function",

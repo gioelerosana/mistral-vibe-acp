@@ -12,8 +12,8 @@ import queue
 import threading
 import time
 import uuid
-from collections.abc import Callable
-from dataclasses import replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any
@@ -22,8 +22,9 @@ from . import config, native
 from .pool import POOL, VibePool
 from .rpc import AcpError, ConnectionLost
 from .transcript import ParsedCall, ParsedReply, StreamFilter, parse_reply, render_request, tool_specs
-from .turn import (TurnCancelled, TurnRequest, TurnResult, VibeTurnError, classify_acp_error, close_session,
-                   model_entries, model_matches, open_session, run_turn)
+from .turn import (CONTROL_TIMEOUT, TurnCancelled, TurnRequest, TurnResult, VibeStalled, VibeTurnError,
+                   classify_acp_error, close_session, config_option, model_entries, model_matches, open_session,
+                   run_turn, thinking_facts)
 
 logger = logging.getLogger("hermes.mistral_vibe_acp")
 
@@ -39,7 +40,71 @@ RETRY_NOTE = (
     "off or was not valid JSON, so it was discarded. Write the turn again; give each tool call as one "
     "complete block.</hermes_note>"
 )
+REFUSED_NOTE = (
+    "\n\n<hermes_note>Your previous attempt at this turn called {names} as a function. Those functions "
+    "do not exist here and the call was refused. Write the turn again: call Hermes tools only with "
+    "```hermes blocks, or answer directly.</hermes_note>"
+)
 START_TIMEOUT = 60.0
+
+
+@dataclass
+class ModelFacts:
+    """What a model's session says about it: the alias and name Vibe runs it under, its thinking
+    levels and the level it uses by default. Learned from ``session/new`` (no inference)."""
+
+    alias: str
+    name: str
+    levels: list[str] = field(default_factory=list)
+    default: str = ""
+    fingerprint: Any = None
+
+
+#: Requested (resolved) model -> its facts, learned on its default-thinking process.
+_MODEL_FACTS: dict[str, ModelFacts] = {}
+#: Requested model -> (install fingerprint, thinking levels the model API refused). A level can be
+#: in the user's Vibe config yet not accepted by the served model (a hand-written thinking_levels).
+_REJECTED_LEVELS: dict[str, tuple[Any, set[str]]] = {}
+#: Requested model -> the thinking level its last request ran with (None: the default), so a
+#: pre-warm starts the process the next request will use.
+_LAST_THINKING: dict[str, str | None] = {}
+_PLUGIN_FINGERPRINT = config.plugin_fingerprint()
+_warned_plugin_change = False
+
+
+def _facts_from(session: Mapping[str, Any], fingerprint: Any) -> ModelFacts | None:
+    option = config_option(session, "model") or {}
+    alias = option.get("currentValue")
+    if not isinstance(alias, str) or not alias:
+        return None
+    name = next((str(e.get("description") or alias) for e in option.get("options") or ()
+                 if isinstance(e, dict) and e.get("value") == alias), alias)
+    current, levels = thinking_facts(session)
+    return ModelFacts(alias=alias, name=name, levels=levels, default=current, fingerprint=fingerprint)
+
+
+def requested_effort(kwargs: Mapping[str, Any]) -> str | None:
+    """The reasoning level a chat-completions call asks for, as a Vibe level name, or None.
+
+    Hermes sends ``reasoning_effort`` (this provider's ``build_api_kwargs_extras``); OpenAI-style
+    ``extra_body={"reasoning": {...}}`` / ``reasoning={...}`` and ``extra_body["reasoning_effort"]``
+    are read too.
+    """
+    extra = kwargs.get("extra_body") if isinstance(kwargs.get("extra_body"), Mapping) else {}
+    for value in (kwargs.get("reasoning_effort"), kwargs.get("reasoning"), extra.get("reasoning_effort"),
+                  extra.get("reasoning")):
+        level = config.normalize_effort(value)
+        if level is not None:
+            return level
+    return None
+
+
+def _check_plugin_code() -> None:
+    global _warned_plugin_change
+    if not _warned_plugin_change and config.plugin_fingerprint() != _PLUGIN_FINGERPRINT:
+        _warned_plugin_change = True
+        logger.warning("The mistral-vibe-acp plugin changed on disk; restart Hermes (and its gateway) to "
+                       "load the new version.")
 
 
 def _seconds(timeout: Any, default: float = DEFAULT_TIMEOUT) -> float:
@@ -105,11 +170,16 @@ class VibeBridgeClient:
     # ── public surface ───────────────────────────────────────
     def close(self) -> None:
         """Cancel this client's in-flight turns. The shared Vibe process stays up for other clients."""
+        self.cancel()
+        self.is_closed = True
+
+    def cancel(self) -> None:
+        """Hermes' interrupt hook for non-HTTP transports: stop this client's in-flight turns
+        without closing the client (Hermes may call it from another thread)."""
         with self._inflight_lock:
             events = list(self._inflight)
         for event in events:
             event.set()
-        self.is_closed = True
 
     def list_models(self, *, timeout_seconds: float = 30.0) -> list[str]:
         return [row["id"] for row in self.discover_models(timeout_seconds=timeout_seconds)]
@@ -128,8 +198,13 @@ class VibeBridgeClient:
         """Tokens of Hermes conversation that fit ``model`` (Vibe's default when None): the window
         Vibe enforces, less what Vibe's own prompt and tool declarations take. Costs no inference."""
         requested = self._resolve_model(model)
-        if requested in _CONTEXT_SIZES:
-            return _CONTEXT_SIZES[requested]
+        if requested not in _CONTEXT_SIZES:
+            self._probe(requested, timeout_seconds)
+        return _CONTEXT_SIZES.get(requested)
+
+    def _probe(self, requested: str, timeout_seconds: float) -> dict[str, Any]:
+        """Open (and close) a session on the model's default process: starts it if needed and learns
+        the model's context window and thinking levels. Costs no inference."""
         deadline = time.monotonic() + timeout_seconds
         with self._lease(timeout_seconds, requested or None) as conn:
             session = open_session(conn, self.cwd, max(1.0, deadline - time.monotonic()))
@@ -137,11 +212,62 @@ class VibeBridgeClient:
             size = conn.context_size
         if requested and not model_matches(session, requested):
             _CONTEXT_SIZES[requested] = None  # an unknown model runs as Vibe's default: says nothing
+            return session
+        self._learn(requested, session)
+        if size:
+            _CONTEXT_SIZES[requested] = max(size - VIBE_OVERHEAD_TOKENS, size // 2)
+        return session
+
+    def prewarm(self, model: str | None = None) -> None:
+        """Start ``model``'s process in the background, with a session ready, unless it runs: the
+        default-thinking one, and the one for the level its last request used."""
+        if not config.env_flag(config.WARM_ENV, True):
+            return
+        requested = self._resolve_model(model)
+        facts = _MODEL_FACTS.get(requested)
+        level = _LAST_THINKING.get(requested)
+        variants: list[tuple[ModelFacts, str] | None] = [None]
+        if facts is not None and level:
+            variants.append((facts, level))
+        try:
+            argv = self._argv()
+            cold = [v for v in variants
+                    if not self._pool.is_warm(argv, self._child_env(requested or None, v), cwd=str(Path.home()))]
+        except Exception:  # noqa: BLE001 - nothing to warm; the request will report it
+            return
+
+        def work() -> None:
+            for variant in cold:
+                try:
+                    if variant is None:
+                        self._probe(requested, START_TIMEOUT)
+                    else:
+                        with self._lease(START_TIMEOUT, requested or None, variant) as conn:
+                            session = open_session(conn, self.cwd, CONTROL_TIMEOUT)
+                            close_session(conn, str(session["sessionId"]))
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Pre-warming Mistral Vibe for %r failed: %s", model, exc)
+
+        if cold:
+            threading.Thread(target=work, name="vibe-acp-prewarm", daemon=True).start()
+
+    def model_facts(self, model: str | None, *, timeout_seconds: float = 30.0) -> ModelFacts | None:
+        """The model's thinking levels and default (cached; learned from a session, no inference)."""
+        requested = self._resolve_model(model)
+        fingerprint = self._fingerprint()
+        facts = _MODEL_FACTS.get(requested)
+        if facts is not None and facts.fingerprint == fingerprint:
+            return facts
+        session = self._probe(requested, timeout_seconds)
+        if requested and not model_matches(session, requested):
             return None
-        if not size:
-            return None
-        _CONTEXT_SIZES[requested] = max(size - VIBE_OVERHEAD_TOKENS, size // 2)
-        return _CONTEXT_SIZES[requested]
+        return _MODEL_FACTS.get(requested)
+
+    def _learn(self, requested: str, session: Mapping[str, Any]) -> ModelFacts | None:
+        facts = _facts_from(session, self._fingerprint())
+        if facts is not None:
+            _MODEL_FACTS[requested] = facts
+        return facts
 
     def _resolve_model(self, model: str | None) -> str:
         requested = str(model or "").strip()
@@ -165,31 +291,78 @@ class VibeBridgeClient:
     def _argv(self) -> list[str]:
         return config.resolve_command(self._command, self._args)
 
-    def _lease(self, timeout: float, model: str | None = None):
-        argv = self._argv()
+    def _child_env(self, model: str | None = None, thinking: tuple[ModelFacts, str] | None = None) -> dict[str, str]:
         env = config.child_env(self._env_factory())
         if model:
             # Vibe's ACP model switch (session/set_config_option) saves the pick as the user's default
             # model in ~/.vibe/config.toml. Instead, the child is launched with the model through Vibe's
             # environment config layer, which is never written; each model gets its own warm process.
             env["VIBE_ACTIVE_MODEL"] = model
+        if thinking is not None:
+            # The thinking switch (set_config_option "thinking") is saved to config.toml as well, so a
+            # non-default level is also set through the environment layer, as a process of its own.
+            facts, level = thinking
+            env["VIBE_MODELS"] = config.thinking_models_env(env, facts.alias, facts.name, level)
+        return env
+
+    def _fingerprint(self) -> Any:
+        try:
+            return config.install_fingerprint(self._argv(), config.child_env(self._env_factory()))
+        except FileNotFoundError:
+            return None
+
+    def _lease(self, timeout: float, model: str | None = None, thinking: tuple[ModelFacts, str] | None = None):
+        argv = self._argv()
+        env = self._child_env(model, thinking)
         self._pool.idle_seconds = config.env_float(config.IDLE_ENV, self._pool.idle_seconds)
         self._pool.max_processes = int(config.env_float(config.MAX_PROCESSES_ENV, self._pool.max_processes))
         return self._pool.lease(argv, env, cwd=str(Path.home()), timeout=min(timeout, START_TIMEOUT),
-                                warm=config.env_flag(config.WARM_ENV, True))
+                                warm=config.env_flag(config.WARM_ENV, True),
+                                fingerprint=config.install_fingerprint(argv, env))
+
+    def _thinking_for(self, request: TurnRequest) -> tuple[ModelFacts, str] | None:
+        """The process-level thinking override a request needs, or None for the model's default."""
+        if not request.effort:
+            return None
+        try:
+            facts = self.model_facts(request.model,
+                                     timeout_seconds=min(30.0, max(1.0, request.deadline - time.monotonic())))
+        except Exception as exc:  # noqa: BLE001 - the turn itself will report a broken Vibe
+            logger.debug("Could not read Mistral Vibe's thinking levels: %s", exc)
+            return None
+        if facts is None:
+            return None
+        fingerprint, rejected = _REJECTED_LEVELS.get(request.model or "", (None, set()))
+        refused = rejected if fingerprint == facts.fingerprint else set()
+        level = config.pick_level(request.effort, [lvl for lvl in facts.levels if lvl not in refused])
+        if level is None or level == facts.default:
+            return None
+        return facts, level
 
     def _run(self, request: TurnRequest) -> TurnResult:
+        _check_plugin_code()
         with self._inflight_lock:
             self._inflight.add(request.cancel)
         try:
-            with self._lease(max(1.0, request.deadline - time.monotonic()), request.model) as conn:
-                try:
-                    return run_turn(conn, request)
-                except TimeoutError:
-                    # A wedged child must not poison the next request: start a fresh one.
-                    if not request.cancel.is_set():
-                        self._pool.discard(conn)
+            thinking = self._thinking_for(request)
+            _LAST_THINKING[request.model or ""] = thinking[1] if thinking else None
+            request.stall_seconds = config.stall_seconds(self._env_factory())
+            try:
+                return self._attempt(request, thinking)
+            except VibeTurnError as exc:
+                if thinking is None or "reasoning_effort" not in str(exc) or request.cancel.is_set():
                     raise
+                # The model API refused the level (e.g. "off" on a model that always reasons, listed
+                # in a hand-written thinking_levels). Remember it and answer at the model's default.
+                facts, level = thinking
+                fingerprint, rejected = _REJECTED_LEVELS.get(request.model or "", (None, set()))
+                if fingerprint != facts.fingerprint:
+                    rejected = set()
+                rejected.add(level)
+                _REJECTED_LEVELS[request.model or ""] = (facts.fingerprint, rejected)
+                logger.warning("Mistral Vibe model %s refused thinking %r; using its default (%s) instead",
+                               facts.alias, level, facts.default or "?")
+                return self._attempt(request, None)
         except ConnectionLost as exc:
             raise VibeTurnError(str(exc), status_code=503) from exc
         except AcpError as exc:  # a control request outside run_turn's own mapping
@@ -202,6 +375,23 @@ class VibeBridgeClient:
         finally:
             with self._inflight_lock:
                 self._inflight.discard(request.cancel)
+
+    def _attempt(self, request: TurnRequest, thinking: tuple[ModelFacts, str] | None) -> TurnResult:
+        request.thinking = thinking[1] if thinking else None
+        requested = request.model or ""
+        # Sessions of the default-thinking process tell the model's levels and default.
+        request.on_session = None if thinking else (
+            lambda session: self._learn(requested, session)
+            if not requested or model_matches(session, requested) else None)
+        with self._lease(max(1.0, request.deadline - time.monotonic()), request.model, thinking) as conn:
+            try:
+                return run_turn(conn, request)
+            except TimeoutError as exc:
+                # A wedged child must not poison the next request: start a fresh one. A stall the
+                # child still answered (cancel acknowledged) leaves a healthy process.
+                if not request.cancel.is_set() and not (isinstance(exc, VibeStalled) and exc.process_ok):
+                    self._pool.discard(conn)
+                raise
 
     def _explain_model(self, request: TurnRequest, error: VibeTurnError) -> VibeTurnError:
         """After a failure with an explicit model, check (on the default-model process) whether the
@@ -234,6 +424,7 @@ class VibeBridgeClient:
             cwd=self.cwd, prompt=rendered.blocks(), deadline=time.monotonic() + _seconds(timeout),
             model=requested or None,
             translate=(lambda name, raw: native.translate(name, raw, schemas)) if schemas else None,
+            effort=requested_effort(kwargs),
         )
         names = [spec["name"] for spec in specs]
         if stream:
@@ -242,16 +433,30 @@ class VibeBridgeClient:
         return self._completion(result, parsed, reserved, requested)
 
     def _run_parsed(self, request: TurnRequest, names: list[str], reserved: set[str]):
-        """Run the turn and parse it. A reply whose only tool call was cut off or malformed is run once
-        more, with a note, rather than handed to Hermes as a final answer that lost its call."""
+        """Run the turn and parse it. A reply that lost its call is run once more, with a note,
+        rather than handed to Hermes as a final answer: a cut-off or malformed ``hermes`` block, or a
+        call of one of Vibe's own functions that Hermes has no equivalent for (Vibe refuses it and,
+        with one model request per session, ends the turn there)."""
         result = self._run(request)
         parsed = parse_reply(result.text, names, reserved)
-        if parsed.malformed and not parsed.calls and not result.native_calls:
+        if parsed.calls or result.native_calls:
+            return result, parsed
+        note = ""
+        if parsed.malformed:
             logger.warning("Vibe reply had a malformed tool call block; asking the model once more")
-            retry = replace(request, prompt=_with_note(request.prompt, RETRY_NOTE), on_text=None,
-                            on_reasoning=None)
+            note = RETRY_NOTE
+        elif result.refused_names:
+            logger.warning("Model called Vibe's %s, which Hermes has no equivalent for; asking it once more",
+                           ", ".join(result.refused_names))
+            note = REFUSED_NOTE.format(names=", ".join(f"`{n}`" for n in result.refused_names))
+        if note:
+            retry = replace(request, prompt=_with_note(request.prompt, note), on_text=None, on_reasoning=None)
             result = self._run(retry)
             parsed = parse_reply(result.text, names, reserved)
+            if result.refused_names and not parsed.calls and not result.native_calls:
+                raise VibeTurnError(
+                    "The model kept calling Mistral Vibe's built-in tools, which are disabled when Vibe "
+                    "runs as a Hermes provider.", status_code=502)
         return result, parsed
 
     def _tool_calls(self, parsed_calls: list[ParsedCall], result: TurnResult, reserved: set[str]) -> list[Any]:
@@ -270,7 +475,7 @@ class VibeBridgeClient:
     def _finish_reason(result: TurnResult, has_calls: bool) -> str:
         if has_calls:
             return "tool_calls"
-        if result.stop_reason in ("max_tokens", "max_turn_requests"):
+        if result.stop_reason == "max_tokens":
             return "length"
         if result.stop_reason == "refusal":
             return "content_filter"

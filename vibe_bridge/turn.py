@@ -26,6 +26,8 @@ NATIVE_BATCH_GRACE = 2.0
 CONTROL_TIMEOUT = 30.0
 #: How long a cancelled prompt may take to wind down before the turn gives up on it.
 CANCEL_GRACE = 5.0
+#: A session opened ahead of time is used only this long; after that a fresh one is opened.
+SPARE_MAX_AGE = 300.0
 
 
 class VibeTurnError(RuntimeError):
@@ -42,6 +44,16 @@ class TurnCancelled(RuntimeError):
     """The caller cancelled the turn (Hermes interrupt or closed stream)."""
 
 
+class VibeStalled(TimeoutError):
+    """Vibe went silent mid-turn for longer than the stall limit. A ``TimeoutError``, so Hermes
+    treats it as a transport timeout and retries. ``process_ok`` says whether Vibe still
+    acknowledged the cancel (the process is healthy and can stay in the pool)."""
+
+    def __init__(self, message: str, *, process_ok: bool) -> None:
+        super().__init__(message)
+        self.process_ok = process_ok
+
+
 @dataclass
 class TurnRequest:
     cwd: str
@@ -54,6 +66,14 @@ class TurnRequest:
     #: Maps a call of one of Vibe's own tools (name, ACP rawInput) to a Hermes call (name, arguments
     #: JSON), or None when Hermes has no equivalent. See ``native.translate``.
     translate: Callable[[str, Any], tuple[str, str] | None] | None = None
+    #: Reasoning level Hermes asked for, as a Vibe level name (None: the model's configured default).
+    effort: str | None = None
+    #: The level the process was launched with for this turn (checked against the session).
+    thinking: str | None = None
+    #: Seconds without any ACP update before the turn counts as stalled (0: no watchdog).
+    stall_seconds: float = 0.0
+    #: Called with each new session's ``session/new`` result (model facts are learned from it).
+    on_session: Callable[[dict[str, Any]], None] | None = None
 
 
 @dataclass
@@ -66,11 +86,15 @@ class TurnResult:
     completion_tokens: int = 0
     cached_tokens: int = 0
     native_tool_attempts: int = 0
+    #: Vibe functions the model called that Hermes has no equivalent for (refused).
+    refused_names: list[str] = field(default_factory=list)
     #: Calls of Vibe's own tools, translated to Hermes tools: ``[(name, arguments_json)]``.
     native_calls: list[tuple[str, str]] = field(default_factory=list)
     #: Model requests Vibe made for this turn (``usage_update._meta.steps``); above 2 means the model
     #: spent requests on calls Vibe refused without reporting them over ACP.
     steps: int = 0
+    #: The session's thinking level, as Vibe reported it.
+    thinking: str = ""
 
 
 # ── session config options ───────────────────────────────────
@@ -138,25 +162,90 @@ def classify_acp_error(exc: AcpError) -> VibeTurnError:
     return VibeTurnError(f"Mistral Vibe error: {message}", status_code=502)
 
 
-# ── the turn ─────────────────────────────────────────────────
-def open_session(conn: VibeConnection, cwd: str, timeout: float) -> dict[str, Any]:
+def _stop_reason(result: Mapping[str, Any], session: Mapping[str, Any]) -> str:
+    reason = str(result.get("stopReason") or "end_turn")
+    # The one-request limit this bridge sets is how every turn ends, not a cut-off answer.
+    return "end_turn" if reason == "max_turn_requests" and session.get("_hermes_max_turns") else reason
+
+
+#: Session updates that carry model output; anything else does not reset the stall watchdog.
+PROGRESS_UPDATES = frozenset({"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"})
+
+
+def _kinds(kinds: dict[Any, int]) -> str:
+    return ", ".join(f"{k}={n}" for k, n in sorted(kinds.items(), key=lambda kv: -kv[1])) or "none"
+
+
+def thinking_facts(session: Mapping[str, Any] | None) -> tuple[str, list[str]]:
+    """``(current level, offered levels)`` of a session ("" and [] when the model has no control)."""
+    option = config_option(session, "thinking") or {}
+    current = option.get("currentValue")
+    return (current if isinstance(current, str) else ""), option_values(option)
+
+
+# ── sessions ─────────────────────────────────────────────────
+# Opening a session costs 0.2 s on a warm process (0.7 s for its first) and closing one another
+# 0.1 s. Neither belongs on a request's critical path: every request takes a session that was
+# opened ahead of time (a fresh, unused one, so nothing is shared between requests) and the
+# next one is opened in the background; sessions are closed without waiting for the reply.
+#: Model requests Vibe may make per prompt. Hermes runs the agent loop, so one is all a turn needs:
+#: when the model calls one of Vibe's own tools, Vibe refuses it and stops instead of starting a
+#: second request (with the whole prompt again) to tell the model so. A session setting, never saved.
+SESSION_MAX_TURNS = "1"
+
+
+def _new_session(conn: VibeConnection, cwd: str, timeout: float) -> dict[str, Any]:
     try:
         session = conn.request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=timeout) or {}
     except AcpError as exc:
         raise classify_acp_error(exc) from exc
-    if not str(session.get("sessionId") or "").strip():
+    session_id = str(session.get("sessionId") or "").strip()
+    if not session_id:
         raise VibeTurnError("Mistral Vibe did not return a session id.")
+    try:
+        conn.request("session/set_config_option", {"sessionId": session_id, "configId": "max_turns",
+                                                   "value": SESSION_MAX_TURNS}, timeout=timeout)
+        session["_hermes_max_turns"] = True
+    except AcpError as exc:  # an older Vibe: the turn is cut short by cancelling it instead
+        logger.debug("Vibe session has no max_turns setting: %s", exc)
+    return session
+
+
+def refill_spare(conn: VibeConnection, cwd: str) -> None:
+    """Open the next spare session for ``cwd`` in the background (no-op when one exists)."""
+    if not conn.alive or not conn.start_refill(cwd):
+        return
+
+    def work() -> None:
+        session = None
+        try:
+            session = _new_session(conn, cwd, CONTROL_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 - the next request opens its own session
+            logger.debug("Opening a spare Vibe session failed: %s", exc)
+        finally:
+            conn.finish_refill(cwd, session)
+
+    threading.Thread(target=work, name="vibe-acp-spare", daemon=True).start()
+
+
+def open_session(conn: VibeConnection, cwd: str, timeout: float, *, spare: bool = True) -> dict[str, Any]:
+    """A fresh session on ``conn``: the spare one when ready, else a new one. ``spare`` also
+    prepares the next."""
+    session = conn.take_spare(cwd, SPARE_MAX_AGE) if spare else None
+    if session is None:
+        session = _new_session(conn, cwd, timeout)
+    if spare:
+        refill_spare(conn, cwd)
     return session
 
 
 def close_session(conn: VibeConnection, session_id: str) -> None:
-    if not conn.alive:
-        return
-    try:
-        conn.request("session/close", {"sessionId": session_id}, timeout=5.0)
-    except (AcpError, ConnectionLost, TimeoutError) as exc:
-        logger.debug("Closing Vibe session %s failed: %s", session_id, exc)
+    """Close a session without waiting: Vibe frees it in its own time."""
+    if conn.alive:
+        conn.send_and_forget("session/close", {"sessionId": session_id})
 
+
+# ── the turn ─────────────────────────────────────────────────
 
 def run_turn(conn: VibeConnection, req: TurnRequest) -> TurnResult:
     """Run one prompt in a new session on ``conn``. Raises VibeTurnError, TurnCancelled, TimeoutError
@@ -168,13 +257,21 @@ def run_turn(conn: VibeConnection, req: TurnRequest) -> TurnResult:
             raise TimeoutError("Mistral Vibe did not answer before the request timeout")
         return min(remaining, cap) if cap is not None else remaining
 
+    started = time.monotonic()
     session = open_session(conn, req.cwd, left(CONTROL_TIMEOUT))
     session_id = str(session["sessionId"])
+    opened = time.monotonic() - started
+    if req.on_session is not None:
+        req.on_session(session)
+    thinking, _levels = thinking_facts(session)
+    if req.thinking and thinking != req.thinking:
+        logger.warning("Mistral Vibe runs thinking %r, not the requested %r", thinking or "?", req.thinking)
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
     stop = threading.Event()  # set by the update handler when the turn must end early
     state: dict[str, Any] = {"attempts": 0, "lost": False, "cached": 0, "seen_calls": set(),
-                             "native": [], "pending": set(), "native_at": 0.0}
+                             "native": [], "pending": set(), "native_at": 0.0,
+                             "activity": time.monotonic(), "first_output": 0.0, "kinds": {}}
     try:
         if req.model and not model_matches(session, req.model):
             offered = ", ".join(option_values(config_option(session, "model"))) or "none"
@@ -201,6 +298,14 @@ def run_turn(conn: VibeConnection, req: TurnRequest) -> TurnResult:
                 return
             update = params.get("update") or {}
             kind = update.get("sessionUpdate")
+            kinds = state["kinds"]
+            kinds[kind] = kinds.get(kind, 0) + 1
+            if kind in PROGRESS_UPDATES:
+                # Only model output counts as life: Vibe also sends bookkeeping updates (usage,
+                # session info, commands) while the model API call hangs.
+                state["activity"] = time.monotonic()
+            if kind in ("agent_message_chunk", "agent_thought_chunk", "tool_call") and not state["first_output"]:
+                state["first_output"] = state["activity"]
             if kind in ("agent_message_chunk", "agent_thought_chunk"):
                 content = update.get("content") or {}
                 text = content.get("text") if isinstance(content, dict) else None
@@ -248,11 +353,13 @@ def run_turn(conn: VibeConnection, req: TurnRequest) -> TurnResult:
                     return
                 name = name or str(update.get("title") or "")
                 state["attempts"] += 1
+                state.setdefault("refused", []).append(name or "?")
                 logger.info("Model called Vibe's disabled tool %r (attempt %d)", name or "?", state["attempts"])
                 if state["attempts"] >= MAX_NATIVE_TOOL_ATTEMPTS:
                     stop.set()
 
         conn.subscribe(session_id, on_update)
+        prompt_sent = state["activity"] = time.monotonic()
         pending = conn.send_request("session/prompt", {"sessionId": session_id, "prompt": req.prompt})
         cancelled_by = ""
         try:
@@ -267,6 +374,10 @@ def run_turn(conn: VibeConnection, req: TurnRequest) -> TurnResult:
                     cancelled_by = "native"
                 elif time.monotonic() >= req.deadline:
                     cancelled_by = "deadline"
+                elif req.stall_seconds and time.monotonic() - state["activity"] > req.stall_seconds:
+                    # Nothing from Vibe for this long: the model API stalled (or Vibe is stuck in
+                    # its own retries). Hermes retries the request on a fresh session.
+                    cancelled_by = "stall"
                 if cancelled_by:
                     break
                 pending.wait_done(0.05)
@@ -290,6 +401,15 @@ def run_turn(conn: VibeConnection, req: TurnRequest) -> TurnResult:
                     pass
                 if cancelled_by == "caller":
                     raise TurnCancelled("Mistral Vibe turn cancelled")
+                if cancelled_by == "stall":
+                    silent = time.monotonic() - state["activity"]
+                    logger.warning("Vibe turn stalled: model=%s no model output for %.0fs (limit %.0fs, %s); "
+                                   "updates seen: %s", model, silent, req.stall_seconds,
+                                   "HERMES_VIBE_STALL_SECONDS", _kinds(state["kinds"]))
+                    raise VibeStalled(
+                        f"Mistral Vibe stalled: no output from the model for {silent:.0f}s "
+                        f"(HERMES_VIBE_STALL_SECONDS={req.stall_seconds:g}); the request can be retried.",
+                        process_ok=pending.done())
                 if cancelled_by == "deadline":
                     raise TimeoutError("Mistral Vibe did not answer before the request timeout")
                 raise VibeTurnError(
@@ -307,18 +427,25 @@ def run_turn(conn: VibeConnection, req: TurnRequest) -> TurnResult:
         close_session(conn, session_id)
 
     usage = result.get("usage") or {}
-    logger.info("Vibe turn: model=%s steps=%s stop=%s handed_to_hermes=%d refused=%d in=%s out=%s",
-                model, state.get("steps"), result.get("stopReason"), len(state["native"]), state["attempts"],
-                usage.get("inputTokens"), usage.get("outputTokens"))
+    done = time.monotonic()
+    first = state["first_output"] - prompt_sent if state["first_output"] else None
+    logger.info("Vibe turn: model=%s thinking=%s steps=%s stop=%s handed_to_hermes=%d refused=%d in=%s out=%s "
+                "cached=%s session=%.2fs first=%s total=%.2fs",
+                model, thinking or "-", state.get("steps"), result.get("stopReason"), len(state["native"]),
+                state["attempts"], usage.get("inputTokens"), usage.get("outputTokens"),
+                state["cached"] or usage.get("cachedReadTokens") or 0, opened,
+                f"{first:.2f}s" if first is not None else "-", done - started)
     prompt_tokens = int(usage.get("inputTokens") or 0)
     completion_tokens = int(usage.get("outputTokens") or 0)
     return TurnResult(
         text="".join(text_parts[:state.get("text_cut", len(text_parts))]),
         reasoning="".join(reasoning_parts), model=model,
-        stop_reason="tool_calls" if state["native"] else str(result.get("stopReason") or "end_turn"),
+        stop_reason="tool_calls" if state["native"] else _stop_reason(result, session),
         prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
         cached_tokens=int(state["cached"] or usage.get("cachedReadTokens") or 0),
         native_tool_attempts=int(state["attempts"]),
+        refused_names=list(dict.fromkeys(state.get("refused", []))),
         native_calls=list(state["native"]),
         steps=int(state.get("steps") or 0),
+        thinking=thinking,
     )

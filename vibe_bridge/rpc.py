@@ -12,9 +12,13 @@ import itertools
 import json
 import logging
 import os
+import queue
+import signal
 import subprocess
+import sys
 import threading
 import time
+from concurrent.futures import Future
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -83,6 +87,61 @@ class PendingRequest:
         self._conn._forget(self.id)
 
 
+# ── child lifetime ───────────────────────────────────────────
+# A child must not outlive Hermes. When Hermes exits, even by SIGKILL, the kernel closes the
+# child's stdin and ``vibe-acp`` exits on that EOF (it also takes its ``vibe-background`` helper
+# with it). On Linux the child additionally gets PR_SET_PDEATHSIG, for a child too wedged to read
+# its stdin. The signal is SIGKILL: a vibe-acp waiting on a hung model API call turns SIGTERM into
+# a graceful shutdown that waits for that call forever (seen live), and with Hermes gone nobody
+# needs its output; its vibe-background helper exits when vibe-acp does. That signal fires when the *thread* that started the child ends, not the process, so
+# children are started from one long-lived thread, and through a tiny exec wrapper instead of a
+# ``preexec_fn`` (which can deadlock in a threaded program like Hermes).
+_PDEATHSIG_EXEC = (
+    "import ctypes,os,sys\n"
+    "ctypes.CDLL(None,use_errno=True).prctl(1,9,0,0,0)\n"  # PR_SET_PDEATHSIG, SIGKILL
+    "if os.getppid()!=int(sys.argv[1]):os._exit(70)\n"  # the parent already died
+    "os.execv(sys.argv[2],sys.argv[2:])\n"
+)
+
+
+def pdeathsig_argv(argv: Sequence[str]) -> list[str]:
+    """``argv`` wrapped so the child is signalled when this process dies (Linux), else unchanged."""
+    if not sys.platform.startswith("linux") or not sys.executable or not argv or not os.path.isabs(argv[0]):
+        return list(argv)
+    return [sys.executable, "-I", "-S", "-c", _PDEATHSIG_EXEC, str(os.getpid()), *argv]
+
+
+class _Spawner:
+    """Runs ``Popen`` on one thread that lives as long as the process (see above)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._jobs: queue.SimpleQueue[tuple[Callable[[], Any], Future]] = queue.SimpleQueue()
+        self._thread: threading.Thread | None = None
+
+    def run(self, job: Callable[[], Any]) -> Any:
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._loop, name="vibe-acp-spawner", daemon=True)
+                self._thread.start()
+        if threading.current_thread() is self._thread:
+            return job()
+        future: Future = Future()
+        self._jobs.put((job, future))
+        return future.result()
+
+    def _loop(self) -> None:
+        while True:
+            job, future = self._jobs.get()
+            try:
+                future.set_result(job())
+            except BaseException as exc:  # noqa: BLE001 - handed to the caller
+                future.set_exception(exc)
+
+
+SPAWNER = _Spawner()
+
+
 class VibeConnection:
     """A live ``vibe-acp`` process. Thread-safe; use :meth:`start` once before anything else."""
 
@@ -108,6 +167,9 @@ class VibeConnection:
         #: The model's context window as Vibe enforces it (``usage_update.size``, sent with every new
         #: session). A process runs one model, so it is per connection.
         self.context_size: int | None = None
+        #: Sessions opened ahead of time, ``{cwd: (opened_at, session/new result)}`` (see turn.py).
+        self._spares: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._refilling: set[str] = set()
 
     # ── lifecycle ────────────────────────────────────────────
     def start(self, timeout: float) -> dict[str, Any]:
@@ -122,7 +184,8 @@ class VibeConnection:
         else:
             # Own process group: a Ctrl-C in Hermes' terminal must not kill the shared child mid-request.
             kwargs["start_new_session"] = True
-        self._proc = self._popen(self.argv, **kwargs)
+        argv = pdeathsig_argv(self.argv) if self._popen is subprocess.Popen else list(self.argv)
+        self._proc = SPAWNER.run(lambda: self._popen(argv, **kwargs))
         self._reader = threading.Thread(target=self._read_stdout, name="vibe-acp-stdout", daemon=True)
         self._stderr_reader = threading.Thread(target=self._read_stderr, name="vibe-acp-stderr", daemon=True)
         self._reader.start()
@@ -164,25 +227,64 @@ class VibeConnection:
         return f"Mistral Vibe ACP process ended ({status})" + (f": {tail}" if tail else "")
 
     def close(self) -> None:
+        """Stop the child: EOF on stdin first (vibe-acp's own clean exit), then SIGTERM, then SIGKILL
+        to its whole process group (it runs in its own session)."""
         proc = self._proc
         self._mark_dead()
         if proc is None:
             return
-        for stream in (proc.stdin,):
-            try:
-                if stream is not None:
-                    stream.close()
-            except OSError:
-                pass
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+            return
+        except Exception:  # noqa: BLE001
+            pass
         try:
             proc.terminate()
             proc.wait(timeout=3)
-        except Exception:
+        except Exception:  # noqa: BLE001
             try:
-                proc.kill()
+                if os.name != "nt":
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
                 proc.wait(timeout=2)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
+
+    # ── spare sessions ───────────────────────────────────────
+    def take_spare(self, cwd: str, max_age: float) -> dict[str, Any] | None:
+        """A session opened ahead of time for ``cwd``, or None. Stale ones are closed."""
+        with self._state_lock:
+            entry = self._spares.pop(cwd, None)
+        if entry is None:
+            return None
+        opened_at, session = entry
+        if time.monotonic() - opened_at > max_age or not self.alive:
+            self.send_and_forget("session/close", {"sessionId": session["sessionId"]})
+            return None
+        return session
+
+    def start_refill(self, cwd: str) -> bool:
+        """Claim the right to open the spare session for ``cwd``; False when one exists or is coming."""
+        with self._state_lock:
+            if cwd in self._spares or cwd in self._refilling or len(self._spares) >= 4:
+                return False
+            self._refilling.add(cwd)
+            return True
+
+    def finish_refill(self, cwd: str, session: dict[str, Any] | None) -> None:
+        with self._state_lock:
+            self._refilling.discard(cwd)
+            if session is not None and self.alive and cwd not in self._spares:
+                self._spares[cwd] = (time.monotonic(), session)
+                return
+        if session is not None:
+            self.send_and_forget("session/close", {"sessionId": session["sessionId"]})
 
     # ── requests ─────────────────────────────────────────────
     def send_request(self, method: str, params: Mapping[str, Any]) -> PendingRequest:
@@ -205,6 +307,13 @@ class VibeConnection:
             return pending.wait(timeout)
         finally:
             pending.forget()
+
+    def send_and_forget(self, method: str, params: Mapping[str, Any]) -> None:
+        """Send a request whose reply nobody waits for (the reply is dropped when it arrives)."""
+        try:
+            self.send_request(method, params).forget()
+        except ConnectionLost:
+            pass
 
     def notify(self, method: str, params: Mapping[str, Any]) -> None:
         self._write({"jsonrpc": "2.0", "method": method, "params": dict(params)})

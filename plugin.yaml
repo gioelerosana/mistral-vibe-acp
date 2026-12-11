@@ -1,0 +1,6 @@
+name: mistral-vibe-acp
+kind: model-provider
+version: "1.0.0"
+description: Use your signed-in Mistral Vibe CLI as Hermes' model over ACP (stock vibe-acp, no patching); Hermes runs the tools.
+author: JoelShepard
+requires_hermes: ">=0.23.4"

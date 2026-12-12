@@ -62,3 +62,10 @@ def test_unknown_forced_tool_is_rejected_before_launch(monkeypatch):
     with pytest.raises(ValueError, match="tool_choice"):
         create(tools=TOOLS[:1], tool_choice=FORCED)
     assert not requests
+
+
+def test_marker_base_url_does_not_disable_hermes_streaming():
+    from vibe_bridge.client import MARKER_BASE_URL
+
+    # Hermes's `_should_stream()` short-circuits to False for `acp://` and `acp+tcp://` URLs.
+    assert not MARKER_BASE_URL.lower().startswith(("acp://", "acp+tcp://"))

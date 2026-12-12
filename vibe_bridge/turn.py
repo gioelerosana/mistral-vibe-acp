@@ -350,7 +350,7 @@ def run_turn(conn: VibeConnection, req: TurnRequest) -> TurnResult:
                 name = str((update.get("_meta") or {}).get("tool_name") or "")
                 translated = req.translate(name, update.get("rawInput")) if req.translate and name else None
                 if translated is not None:
-                    logger.info("Model called Vibe's %r; handing it to Hermes as %r", name, translated[0])
+                    logger.info("Model called %r natively; handing it to Hermes as %r", name, translated[0])
                     if not state["native"]:
                         state["text_cut"] = len(text_parts)  # what follows is a reaction to the refusal
                     state["native"].append(translated)

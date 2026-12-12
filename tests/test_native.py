@@ -39,3 +39,21 @@ def test_unknown_arguments_are_dropped_and_schema_names_win():
     schemas = {"edit_file": {"type": "object", "properties": {"file_path": {}, "old_string": {}, "new_string": {}}}}
     assert call("edit", {"filePath": "x", "oldString": "a", "newString": "b", "replaceAll": False}, schemas) == (
         "edit_file", {"file_path": "x", "old_string": "a", "new_string": "b"})
+
+
+def test_direct_hermes_tools_called_natively_are_forwarded():
+    schemas = {
+        "tool_describe": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+        "skills_list": {"type": "object", "properties": {}},
+        "tool_call": {"type": "object", "properties": {"name": {}, "arguments": {}}, "required": ["name"]},
+        "custom_open": {"type": "object", "properties": {"filePath": {}}, "additionalProperties": True},
+    }
+    assert call("tool_describe", {"name": "terminal"}, schemas) == ("tool_describe", {"name": "terminal"})
+    assert call("skills_list", None, schemas) == ("skills_list", {})
+    assert call("skills_list", {}, schemas) == ("skills_list", {})
+    assert call("tool_call", {"name": "foo", "arguments": {"x": 1}}, schemas) == (
+        "tool_call", {"name": "foo", "arguments": {"x": 1}})
+    assert call("custom_open", {"filePath": "a.py", "extraArg": 42}, schemas) == (
+        "custom_open", {"filePath": "a.py", "extraArg": 42})
+    assert call("tool_describe", {}, schemas) is None  # missing required "name"
+    assert call("unoffered_tool", {"x": 1}, schemas) is None

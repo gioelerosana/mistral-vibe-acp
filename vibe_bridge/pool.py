@@ -29,7 +29,7 @@ from .rpc import VibeConnection
 
 logger = logging.getLogger("hermes.mistral_vibe_acp")
 
-DEFAULT_IDLE_SECONDS = 600.0
+DEFAULT_IDLE_SECONDS = 1800.0
 #: One per model in use (a non-default thinking level is a process of its own). A process with its
 #: helper takes about 270 MB.
 DEFAULT_MAX_PROCESSES = 4

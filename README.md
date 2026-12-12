@@ -189,7 +189,7 @@ which covers a `vibe-acp` stuck on a hung API call.
 | --- | --- | --- |
 | `HERMES_VIBE_ACP_COMMAND` | `vibe-acp` on `PATH`, then the uv tool directory | Command to start |
 | `HERMES_VIBE_ACP_ARGS` | – | Extra arguments (shell-split) |
-| `HERMES_VIBE_IDLE_SECONDS` | `600` | Stop a warm process after this long unused |
+| `HERMES_VIBE_IDLE_SECONDS` | `1800` | Stop a warm process after this long unused |
 | `HERMES_VIBE_MAX_PROCESSES` | `4` | Warm processes kept (one per model and thinking level in use; about 270 MB each) |
 | `HERMES_VIBE_STALL_SECONDS` | `120` | Cancel and retry a turn after this long with no model output (`0`: off) |
 | `HERMES_VIBE_WARM` | `1` | `0` starts a process per request |

@@ -47,27 +47,37 @@ def _snake(name: str) -> str:
 
 
 def translate(vibe_name: str, raw_input: Any, schemas: Mapping[str, Mapping[str, Any]]) -> tuple[str, str] | None:
-    """``(hermes_name, arguments_json)`` for a Vibe tool call, or None when Hermes has no equivalent.
+    """``(hermes_name, arguments_json)`` for a native tool call, or None when Hermes has no equivalent.
 
-    ``schemas`` maps each Hermes tool name to its JSON parameter schema.
+    Matches offered Hermes tool names directly (Vibe 3.2+ reports native calls to Hermes tools such as
+    ``tool_describe`` or ``skill_view`` over ACP with their original name and ``rawInput``), and maps
+    Vibe's built-in file/shell tools via :data:`EQUIVALENTS`. ``schemas`` maps each Hermes tool name to
+    its JSON parameter schema.
     """
+    if raw_input is None:
+        raw_input = {}
     if not isinstance(raw_input, Mapping):
         return None
-    target = next((name for name in EQUIVALENTS.get(vibe_name, ()) if name in schemas), None)
+    exact = vibe_name in schemas
+    target = vibe_name if exact else next((name for name in EQUIVALENTS.get(vibe_name, ()) if name in schemas), None)
     if target is None:
         return None
     schema = schemas[target] or {}
     properties = schema.get("properties")
     properties = properties if isinstance(properties, Mapping) else {}
+    allow_extra = exact and (not properties or bool(schema.get("additionalProperties")))
     defaults = _VIBE_DEFAULTS.get(vibe_name, {})
     arguments: dict[str, Any] = {}
     for key, value in raw_input.items():
         if value is None or defaults.get(key, object()) == value:
             continue
-        candidates = (*_KEY_ALIASES.get(key, ()), key, _snake(key))
+        candidates = (key, *_KEY_ALIASES.get(key, ()), _snake(key))
         name = next((c for c in candidates if c in properties), None)
-        if name is None and not properties:
-            name = _snake(key)
+        if name is None:
+            if allow_extra:
+                name = key
+            elif not properties:
+                name = _snake(key)
         if name is not None and name not in arguments:
             arguments[name] = value
     required = schema.get("required")

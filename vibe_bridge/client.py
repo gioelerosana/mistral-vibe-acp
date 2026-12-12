@@ -28,7 +28,10 @@ from .turn import (CONTROL_TIMEOUT, TurnCancelled, TurnRequest, TurnResult, Vibe
 logger = logging.getLogger("hermes.mistral_vibe_acp")
 
 PLACEHOLDER_MODEL = "mistral-vibe-acp"
-MARKER_BASE_URL = "acp://mistral-vibe"
+# Non-`acp://` scheme: Hermes's `_should_stream()` unconditionally disables streaming for `acp://`
+# and `acp+tcp://` URLs before checking `ProviderProfile.supports_streaming`. Using `vibe-acp://`
+# lets Hermes honor `supports_streaming=True` while remaining a non-HTTP marker URL.
+MARKER_BASE_URL = "vibe-acp://mistral-vibe"
 DEFAULT_TIMEOUT = 900.0
 #: Room for Vibe's own system prompt and tool declarations (about 4.7k tokens in Vibe 3.1) in the window.
 VIBE_OVERHEAD_TOKENS = 8192

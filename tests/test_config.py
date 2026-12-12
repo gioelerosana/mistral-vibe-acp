@@ -113,3 +113,18 @@ def test_install_fingerprint_tracks_login_and_config(tmp_path):
     later = time.time() + 5
     os.utime(exe, (later, later))  # vibe upgraded
     assert config.install_fingerprint([str(exe)], env) != second
+
+
+def test_provider_map_and_bad_environment_values():
+    env = config.child_env({"VIBE_PROVIDERS": '{"proxy":{"api_key_env_var":"PROXY_TOKEN"}}',
+                            "PROXY_TOKEN": "test", config.STALL_ENV: "inf"})
+    assert env["PROXY_TOKEN"] == "test"
+    assert env["VIBE_API_TIMEOUT"] == "180"
+    assert "PROXY_TOKEN" not in config.child_env({"VIBE_PROVIDERS": "null", "PROXY_TOKEN": "test"})
+
+
+def test_relative_command_is_anchored_before_changing_cwd(tmp_path, monkeypatch):
+    command = tmp_path / "custom-acp"
+    command.touch(mode=0o755)
+    monkeypatch.chdir(tmp_path)
+    assert config.resolve_command("./custom-acp")[0] == str(command)

@@ -70,7 +70,7 @@ class MistralVibeACPProfile(ProviderProfile):
     """``auth_type="external_process"``: Vibe keeps its own sign-in; Hermes stores no credential."""
 
     _models_lock = threading.Lock()
-    _models_cache: tuple[float, list[dict[str, str]]] | None = None
+    _models_cache: tuple[float, Any, list[dict[str, str]]] | None = None
 
     def create_client(self, **client_kwargs: Any) -> Any:
         return MistralVibeACPClient(**client_kwargs)
@@ -105,18 +105,20 @@ class MistralVibeACPProfile(ProviderProfile):
         return {"available": True, "logged_in": logged_in, "plan": "", "detail": detail, "login_command": login}
 
     def discover_models(self, **kwargs: Any) -> list[dict[str, str]] | None:
+        client = MistralVibeACPClient()
+        fingerprint = client.configuration_fingerprint()
         with self._models_lock:
             cached = type(self)._models_cache
-            if cached is not None and time.monotonic() - cached[0] < _MODEL_CACHE_SECONDS:
-                return list(cached[1])
+            if cached is not None and cached[1] == fingerprint and time.monotonic() - cached[0] < _MODEL_CACHE_SECONDS:
+                return [dict(row) for row in cached[2]]
         try:
-            rows = MistralVibeACPClient().discover_models(timeout_seconds=30.0)
+            rows = client.discover_models(timeout_seconds=float(kwargs.get("timeout", 30.0)))
         except Exception as exc:  # noqa: BLE001 - fall back to fallback_models
             logger.debug("Mistral Vibe model discovery failed: %s", exc)
             return None
         if rows:
             with self._models_lock:
-                type(self)._models_cache = (time.monotonic(), rows)
+                type(self)._models_cache = (time.monotonic(), fingerprint, [dict(row) for row in rows])
         return rows or None
 
     def get_model_context_length(self, model: str) -> int | None:
@@ -135,7 +137,7 @@ class MistralVibeACPProfile(ProviderProfile):
 
     def fetch_models(self, *, api_key: str | None = None, base_url: str | None = None,
                      timeout: float = 8.0) -> list[str] | None:
-        rows = self.discover_models()
+        rows = self.discover_models(timeout=timeout)
         return [row["id"] for row in rows] if rows else None
 
 

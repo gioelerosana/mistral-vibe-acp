@@ -79,6 +79,10 @@ def main():
                 pending_prompt = None
         elif method == "session/prompt":
             sid = params["sessionId"]
+            if MODE == "cancelled":
+                update(sid, "partial")
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}})
+                continue
             if MODE == "crash":
                 update(sid, "partial")
                 sys.stderr.write("fatal: simulated crash\n")

@@ -14,7 +14,7 @@ import pytest
 
 from vibe_bridge.client import VibeBridgeClient
 from vibe_bridge.pool import VibePool
-from vibe_bridge.turn import VibeStalled
+from vibe_bridge.turn import TurnCancelled, VibeStalled
 
 AGENT = str(Path(__file__).with_name("fake_acp_agent.py"))
 ROOT = Path(__file__).resolve().parents[1]
@@ -198,9 +198,111 @@ def test_hermes_interrupt_cancels_the_turn(tmp_path):
     try:
         threading.Timer(1.0, client.cancel).start()
         started = time.monotonic()
-        with pytest.raises(Exception):
+        with pytest.raises(TurnCancelled):
             client.chat.completions.create(messages=MESSAGES, timeout=30)
         assert time.monotonic() - started < 5
         assert not client.is_closed  # cancel stops the turn, not the client
     finally:
         pool.close()
+
+
+def test_pool_retires_failed_connection_without_breaking_other_leases():
+    pool = VibePool(max_processes=1)
+    env = dict(os.environ, FAKE_ACP_MODE="ok")
+
+    def lease():
+        return pool.lease([sys.executable, AGENT], env, cwd=None, timeout=5)
+
+    try:
+        with lease() as active:
+            with lease() as failed:
+                assert failed is active
+                pool.discard(failed)
+            with lease() as fresh:
+                assert fresh is not active and active.alive
+            assert active.request("session/new", {}, timeout=1)["sessionId"]
+        assert not active.alive
+    finally:
+        pool.close()
+
+
+def test_custom_provider_credentials_and_context_are_isolated(tmp_path):
+    env = dict(os.environ, FAKE_ACP_MODE="ok", HERMES_VIBE_PASS_ENV="FAKE_ACP_MODE,PROVIDER_KEY",
+               PROVIDER_KEY="first", VIBE_HOME=str(tmp_path))
+    pool = VibePool(max_processes=1)
+    client = VibeBridgeClient(command=sys.executable, args=[AGENT], pool=pool, env_factory=env.copy)
+    try:
+        with client._lease(5, "m1") as first:
+            first.context_size = 32000
+            assert client.context_length("m1") == 32000 - 8192
+            env["PROVIDER_KEY"] = "second"
+            with client._lease(5, "m1") as second:
+                assert second is not first
+                second.context_size = 64000
+                assert client.context_length("m1") == 64000 - 8192
+        assert len(pool._slots) == 1
+    finally:
+        pool.close()
+
+
+def test_closed_client_cannot_start_new_turns():
+    client = VibeBridgeClient(command="missing")
+    client.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        client.chat.completions.create(messages=MESSAGES)
+
+
+def test_close_during_startup_does_not_leave_a_warm_process():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vibe_bridge.rpc import VibeConnection
+
+    started = threading.Event()
+    release = threading.Event()
+    children = []
+
+    class SlowConnection(VibeConnection):
+        def start(self, timeout):
+            result = super().start(timeout)
+            children.append(self)
+            started.set()
+            assert release.wait(5)
+            return result
+
+    pool = VibePool(connection_factory=SlowConnection)
+
+    def acquire():
+        with pool.lease([sys.executable, AGENT], dict(os.environ, FAKE_ACP_MODE="ok"), cwd=None, timeout=5):
+            pytest.fail("A lease was returned after shutdown")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(acquire)
+        try:
+            assert started.wait(5)
+            pool.close()
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError, match="closed during startup"):
+            future.result(timeout=5)
+    assert not pool._slots and not children[0].alive
+
+
+def test_dropping_stream_cancels_worker(monkeypatch):
+    import gc
+
+    client = VibeBridgeClient()
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    def wait_for_cancel(request):
+        started.set()
+        if request.cancel.wait(5):
+            cancelled.set()
+        raise TurnCancelled("cancelled")
+
+    monkeypatch.setattr(client, "_run", wait_for_cancel)
+    stream = client.chat.completions.create(messages=MESSAGES, stream=True)
+    assert started.wait(2)
+    del stream
+    gc.collect()
+    assert cancelled.wait(2)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import re
 import shlex
@@ -112,6 +113,10 @@ def _provider_key_vars(env: Mapping[str, str]) -> set[str]:
     try:
         providers = json.loads(env.get("VIBE_PROVIDERS") or "[]")
     except ValueError:
+        return set()
+    if isinstance(providers, Mapping):
+        providers = list(providers.values())
+    if not isinstance(providers, list):
         return set()
     return {p["api_key_env_var"] for p in providers if isinstance(p, dict) and isinstance(p.get("api_key_env_var"), str)}
 
@@ -281,7 +286,7 @@ def _float(raw: Any, default: float) -> float:
         value = float(str(raw).strip())
     except (TypeError, ValueError):
         return default
-    return value if value >= 0 else default
+    return value if math.isfinite(value) and value >= 0 else default
 
 
 def _uv_tool_bin() -> Path | None:
@@ -313,14 +318,15 @@ def resolve_command(command: str | None = None, args: list[str] | tuple[str, ...
     argv_tail = list(args) if args else override_args
     chosen = (command or "").strip() or os.environ.get(COMMAND_ENV, "").strip()
     if chosen:
+        chosen = os.path.expanduser(chosen)
         resolved = shutil.which(chosen) or (chosen if Path(chosen).is_file() else None)
         if resolved is None:
             raise FileNotFoundError(f"Mistral Vibe ACP command {chosen!r} was not found. {INSTALL_HINT}")
-        return [resolved, *argv_tail]
+        return [os.path.abspath(resolved), *argv_tail]
     found = shutil.which("vibe-acp") or (str(path) if (path := _uv_tool_bin()) else None)
     if found is None:
         raise FileNotFoundError(f"`vibe-acp` was not found on PATH. {INSTALL_HINT}")
-    return [found, *argv_tail]
+    return [os.path.abspath(found), *argv_tail]
 
 
 def parse_version(text: str) -> tuple[int, ...]:

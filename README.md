@@ -10,7 +10,7 @@ your Vibe login pays for the model calls and Hermes runs the agent loop and tool
 Hermes stays in charge. Vibe only produces the model's text. Its own tools are switched off, and the
 tool calls go back to Hermes, which runs them with its usual approvals.
 
-Nothing in Vibe is patched and there is no platform-specific code. Tested on Linux with Vibe 3.1.5 and
+The plugin runs the stock Vibe binary. Tested on Linux with Vibe 3.1.5 and
 Hermes 0.23, with Mistral Large 4, GLM 5.3, GLM 5.3 Flash and DeepSeek V4.1 Flash, on real multi-step
 coding tasks.
 
@@ -125,9 +125,10 @@ as a `VIBE_MODELS` override, so each model and level pair runs in its own warm p
 - **Tool bridge.** Each Hermes request is rendered as one prompt: system instructions, the tool
   list, and the conversation, including earlier tool calls and their results. The model answers
   with fenced ` ```hermes ` blocks holding `{"name": …, "arguments": {…}}`. These are parsed back into
-  OpenAI `tool_calls`, and the markup is never shown in streamed text. A block that was cut off makes
-  the plugin ask the model once more instead of handing Hermes a reply that lost its call. Images in
-  user messages are sent as ACP image blocks.
+  OpenAI `tool_calls`. The bridge enforces `tool_choice` for both text and native calls. Only tools
+  offered for this turn can reach Hermes. If a block is invalid or a required call is missing, the
+  bridge retries once and counts both attempts in usage. A second invalid batch raises an error.
+  Inline images in user messages are sent as ACP image blocks.
   The fence is deliberate: served models turn tag-shaped calls (`<tool_call>`, `<hermes_call>`) into
   native function calls, which Vibe refuses without reporting them, so each one wastes a model request.
 - **Vibe's own tools never run; their calls go to Hermes.** Vibe always declares its `read_file`,
@@ -135,7 +136,7 @@ as a `VIBE_MODELS` override, so each model and level pair runs in its own warm p
   tool is denied by policy before it runs. When the model calls one of these four, the plugin
   maps the call onto the Hermes tool that does the same thing (`read_file`, `write_file`, `patch`,
   `terminal`), stops the Vibe turn, and returns the call to Hermes. Calls with no Hermes equivalent
-  are refused; a model that keeps trying is stopped after 3 attempts with a clear error. A permission
+  are refused. Repeated refusals stop the turn with an error. A permission
   request that gets through anyway is answered "reject".
 - **Warm processes, fresh sessions.** A `vibe-acp` process takes about 2.5 s to start, so processes
   are kept warm and reused. Concurrent requests share a process. Each request gets its own ACP session.
@@ -155,7 +156,7 @@ as a `VIBE_MODELS` override, so each model and level pair runs in its own warm p
   logged out, 429 when rate limited, 404 ("model not found", so Hermes falls back instead of retrying)
   for an unknown model, 503 when the process died, 502 otherwise.
   Cancelling a turn in Hermes (Ctrl-C, `/stop`, a gateway interrupt) sends `session/cancel`. A
-  timeout throws away the stuck process.
+  timeout retires the stuck process. Other active sessions can finish before it closes.
 - **Stall watchdog.** If the model sends no output (text, thinking or tool calls) for
   `HERMES_VIBE_STALL_SECONDS` (default 120), the plugin cancels the turn and raises a timeout. Hermes
   retries it on a fresh session. Vibe's own bookkeeping updates do not count as output. The plugin
@@ -208,8 +209,7 @@ Vibe uses its own login and does not bill a different key without you noticing.
   carries the full history (cached, as above).
 - A stalled model request costs up to `HERMES_VIBE_STALL_SECONDS` before Hermes retries it.
 - Vibe declares its own tools to the model anyway (they can't be removed), so a model sometimes
-  calls them. Those calls are translated or refused, as described above. They cost no extra model
-  requests, but the model's answer is shorter by those calls.
+  calls them. Translated calls take one model request. A refused call can trigger one retry.
 - Usage counts in the usage limits of your Mistral plan, as Vibe would. Vibe's telemetry settings
   are left as you configured them.
 - Tool calls go through text, so a weak model can sometimes produce a malformed call. Malformed
@@ -224,6 +224,8 @@ Vibe with its own `VIBE_HOME` against a scripted local OpenAI-compatible server.
 python -m pytest tests
 ```
 
+- `tests/test_hermes.py` – plugin discovery and a tool round trip when Hermes is installed
+- `tests/test_policy.py` – tool selection, invalid batches and retry usage
 - `tests/test_e2e_vibe.py` – the real `vibe-acp` against a fake LLM
 - `tests/test_failures.py` – crashes, hangs, old versions and permission requests, using a fake ACP agent
 - `tests/test_transcript.py` – prompt rendering and tool-call parsing, with fuzzing

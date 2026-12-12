@@ -60,6 +60,7 @@ class TurnRequest:
     prompt: list[dict[str, Any]]
     deadline: float
     model: str | None = None  # checked against the session: the process was launched for it
+    require_tool: bool = False
     on_text: Callable[[str], None] | None = None
     on_reasoning: Callable[[str], None] | None = None
     cancel: threading.Event = field(default_factory=threading.Event)
@@ -195,6 +196,7 @@ SESSION_MAX_TURNS = "1"
 
 
 def _new_session(conn: VibeConnection, cwd: str, timeout: float) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
     try:
         session = conn.request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=timeout) or {}
     except AcpError as exc:
@@ -204,10 +206,13 @@ def _new_session(conn: VibeConnection, cwd: str, timeout: float) -> dict[str, An
         raise VibeTurnError("Mistral Vibe did not return a session id.")
     try:
         conn.request("session/set_config_option", {"sessionId": session_id, "configId": "max_turns",
-                                                   "value": SESSION_MAX_TURNS}, timeout=timeout)
+                                                   "value": SESSION_MAX_TURNS}, timeout=max(0, deadline - time.monotonic()))
         session["_hermes_max_turns"] = True
     except AcpError as exc:  # an older Vibe: the turn is cut short by cancelling it instead
         logger.debug("Vibe session has no max_turns setting: %s", exc)
+    except BaseException:
+        close_session(conn, session_id)
+        raise
     return session
 
 
@@ -257,6 +262,8 @@ def run_turn(conn: VibeConnection, req: TurnRequest) -> TurnResult:
             raise TimeoutError("Mistral Vibe did not answer before the request timeout")
         return min(remaining, cap) if cap is not None else remaining
 
+    if req.cancel.is_set():
+        raise TurnCancelled("Mistral Vibe turn cancelled")
     started = time.monotonic()
     session = open_session(conn, req.cwd, left(CONTROL_TIMEOUT))
     session_id = str(session["sessionId"])
@@ -312,7 +319,7 @@ def run_turn(conn: VibeConnection, req: TurnRequest) -> TurnResult:
                 if not isinstance(text, str) or not text:
                     return
                 if kind == "agent_message_chunk":
-                    if state["native"] and not state["pending"]:
+                    if state["native"]:
                         return  # the model reacting to Vibe's refusal of calls Hermes will run
                     text_parts.append(text)
                     if req.on_text is not None:
@@ -358,11 +365,15 @@ def run_turn(conn: VibeConnection, req: TurnRequest) -> TurnResult:
                 if state["attempts"] >= MAX_NATIVE_TOOL_ATTEMPTS:
                     stop.set()
 
+        if req.cancel.is_set():
+            raise TurnCancelled("Mistral Vibe turn cancelled")
+        left()
         conn.subscribe(session_id, on_update)
         prompt_sent = state["activity"] = time.monotonic()
-        pending = conn.send_request("session/prompt", {"sessionId": session_id, "prompt": req.prompt})
+        pending = None
         cancelled_by = ""
         try:
+            pending = conn.send_request("session/prompt", {"sessionId": session_id, "prompt": req.prompt})
             while not pending.done():
                 if req.cancel.is_set():
                     cancelled_by = "caller"
@@ -421,11 +432,16 @@ def run_turn(conn: VibeConnection, req: TurnRequest) -> TurnResult:
                 except AcpError as exc:
                     raise classify_acp_error(exc) from exc
         finally:
-            pending.forget()
+            if pending is not None:
+                pending.forget()
             conn.unsubscribe(session_id)
     finally:
         close_session(conn, session_id)
 
+    if req.cancel.is_set():
+        raise TurnCancelled("Mistral Vibe turn cancelled")
+    if result.get("stopReason") == "cancelled" and not state["native"]:
+        raise VibeTurnError("Mistral Vibe cancelled the prompt before completion.", status_code=503)
     usage = result.get("usage") or {}
     done = time.monotonic()
     first = state["first_output"] - prompt_sent if state["first_output"] else None

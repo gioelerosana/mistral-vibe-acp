@@ -85,3 +85,29 @@ def test_stream_error_reaches_consumer(make):
     stream = make("crash").chat.completions.create(messages=MESSAGES, stream=True, timeout=30)
     with pytest.raises(VibeTurnError):
         list(stream)
+
+
+def test_unexpected_server_cancel_is_not_a_completed_answer(make):
+    with pytest.raises(VibeTurnError, match="cancelled") as info:
+        make("cancelled").chat.completions.create(messages=MESSAGES)
+    assert info.value.status_code == 503
+
+
+def test_short_pipe_writes_do_not_truncate_acp_messages():
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from vibe_bridge.rpc import VibeConnection
+
+    class ShortPipe(BytesIO):
+        def write(self, data):
+            return super().write(data[:7])
+
+    conn = VibeConnection([], env={})
+    pipe = ShortPipe()
+    conn._proc = SimpleNamespace(stdin=pipe)
+    params = {"sessionId": "s1", "prompt": [{"type": "text", "text": "é🙂" * 1000}]}
+    conn.send_and_forget("session/prompt", params)
+    assert pipe.getvalue().endswith(b"\n")
+    assert json.loads(pipe.getvalue())["params"] == params
+    assert not conn._waiters

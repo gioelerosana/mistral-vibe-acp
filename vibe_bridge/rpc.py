@@ -272,7 +272,7 @@ class VibeConnection:
     def start_refill(self, cwd: str) -> bool:
         """Claim the right to open the spare session for ``cwd``; False when one exists or is coming."""
         with self._state_lock:
-            if cwd in self._spares or cwd in self._refilling or len(self._spares) >= 4:
+            if cwd in self._spares or cwd in self._refilling or len(self._spares) + len(self._refilling) >= 4:
                 return False
             self._refilling.add(cwd)
             return True
@@ -288,11 +288,11 @@ class VibeConnection:
 
     # ── requests ─────────────────────────────────────────────
     def send_request(self, method: str, params: Mapping[str, Any]) -> PendingRequest:
-        if self._dead.is_set():
-            raise ConnectionLost(self.exit_report())
         request_id = next(self._ids)
         waiter = _Waiter()
         with self._state_lock:
+            if self._dead.is_set():
+                raise ConnectionLost(self.exit_report())
             self._waiters[request_id] = waiter
         try:
             self._write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": dict(params)})
@@ -340,7 +340,12 @@ class VibeConnection:
         data = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         with self._write_lock:
             try:
-                proc.stdin.write(data)
+                remaining = memoryview(data)
+                while remaining:
+                    written = proc.stdin.write(remaining)
+                    if not written:
+                        raise BrokenPipeError("Vibe ACP stdin closed")
+                    remaining = remaining[written:]
                 proc.stdin.flush()
             except (BrokenPipeError, OSError, ValueError) as exc:
                 self._mark_dead()

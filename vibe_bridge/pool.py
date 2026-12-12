@@ -36,10 +36,8 @@ DEFAULT_MAX_PROCESSES = 4
 
 
 def launch_key(argv: Sequence[str], env: Mapping[str, str], cwd: str | None) -> str:
-    """Identity of a launch configuration: argv, process cwd and every setting that can change
-    Vibe's behaviour or credentials (``VIBE_*``, ``MISTRAL_*``, ``HOME``)."""
-    relevant = {k: v for k, v in env.items() if k.startswith(("VIBE_", "MISTRAL_")) or k in ("HOME", "USERPROFILE")}
-    blob = json.dumps([list(argv), cwd, sorted(relevant.items())], sort_keys=True)
+    """Hash the filtered child environment, including custom provider keys and proxy settings."""
+    blob = json.dumps([list(argv), cwd, dict(env)], sort_keys=True)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
@@ -62,6 +60,7 @@ class VibePool:
         self._factory = connection_factory
         self._lock = threading.Lock()
         self._slots: dict[str, _Slot] = {}
+        self._generation = 0
         self._starting: dict[str, threading.Event] = {}
         self._retired: list[_Slot] = []  # stale processes still finishing a turn
         self._reaper: threading.Timer | None = None
@@ -89,6 +88,9 @@ class VibePool:
                 finished = slot.retired and slot.active == 0
                 if finished and slot in self._retired:
                     self._retired.remove(slot)
+                evicted = self._evict_locked()
+            for old in evicted:
+                old.close()
             if finished:
                 self._stop(slot.conn, "replaced by a fresh one")
             self._schedule_reap()
@@ -100,15 +102,22 @@ class VibePool:
             return slot is not None and slot.conn.alive
 
     def discard(self, conn: VibeConnection) -> None:
-        """Stop a connection that misbehaved so the next lease starts a fresh process."""
+        """Retire a failed connection without interrupting unrelated active sessions."""
         with self._lock:
             for key, slot in list(self._slots.items()):
                 if slot.conn is conn:
                     del self._slots[key]
+                    if slot.active:
+                        slot.retired = True
+                        self._retired.append(slot)
+                        return
+            if any(slot.conn is conn for slot in self._retired):
+                return
         conn.close()
 
     def close(self) -> None:
         with self._lock:
+            self._generation += 1
             slots, self._slots = [*self._slots.values(), *self._retired], {}
             self._retired = []
             if self._reaper is not None:
@@ -160,6 +169,7 @@ class VibePool:
                 starting = self._starting.get(key)
                 if starting is None:
                     starting = self._starting[key] = threading.Event()
+                    generation = self._generation
                     owner = True
                 else:
                     owner = False
@@ -172,10 +182,19 @@ class VibePool:
                     raise TimeoutError("Timed out waiting for Mistral Vibe ACP to start")
                 continue
             try:
-                conn = self._spawn(argv, env, cwd, max(1.0, deadline - time.monotonic()))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out starting Mistral Vibe ACP")
+                conn = self._spawn(argv, env, cwd, remaining)
                 with self._lock:
-                    slot = self._slots[key] = _Slot(conn, active=1, fingerprint=fingerprint)
-                    evicted = self._evict_locked()
+                    if generation == self._generation:
+                        slot = self._slots[key] = _Slot(conn, active=1, fingerprint=fingerprint)
+                        evicted = self._evict_locked()
+                    else:
+                        slot = None
+                if slot is None:
+                    conn.close()
+                    raise RuntimeError("Vibe pool closed during startup")
                 for old in evicted:
                     old.close()
                 return slot

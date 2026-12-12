@@ -194,3 +194,13 @@ def test_flattened_call_keeps_its_arguments():
     assert call.name == "write_file"
     assert json.loads(call.arguments) == {"path": "a.py", "content": "x = 1\n"}
     assert json.loads(parse_reply('```hermes\n{"name": "write_file"}\n```').calls[0].arguments) == {}
+
+
+def test_invalid_inline_images_never_become_prompt_text():
+    broken = "A" * 4096 + "!!!!"
+    prompt = render_request([{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + broken}},
+        {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0K\nGgo="},
+    ]}])
+    assert broken not in prompt.text
+    assert prompt.images == [{"mimeType": "image/png", "data": "iVBORw0KGgo="}]

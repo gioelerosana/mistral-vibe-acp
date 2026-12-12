@@ -59,6 +59,8 @@ def forwarding_note(tool_names: Iterable[str]) -> str:
 class RenderedPrompt:
     text: str
     images: list[dict[str, str]] = field(default_factory=list)  # [{"mimeType", "data"}]
+    specs: list[dict[str, Any]] = field(default_factory=list)
+    require_tool: bool = False
 
     def blocks(self) -> list[dict[str, Any]]:
         """ACP ``ContentBlock`` list for ``session/prompt``."""
@@ -104,6 +106,21 @@ def tool_specs(tools: Iterable[Any] | None) -> list[dict[str, Any]]:
     return specs
 
 
+def _select_tools(tools: Iterable[Any] | None, choice: Any) -> tuple[list[dict[str, Any]], bool]:
+    """Apply the same tool policy to the prompt, fenced calls and native forwarding."""
+    available = tool_specs(tools)
+    kind = choice if isinstance(choice, str) else _field(choice, "type")
+    if kind == "none":
+        return [], False
+    if kind == "function":
+        name = _field(_field(choice, "function"), "name")
+        available = [tool for tool in available if tool["name"] == name]
+    required = kind in ("required", "any", "function")
+    if required and not available:
+        raise ValueError("tool_choice requires an available function")
+    return available, required
+
+
 def _render_content(content: Any, images: list[dict[str, str]]) -> str:
     if content is None:
         return ""
@@ -125,9 +142,12 @@ def _render_content(content: Any, images: list[dict[str, str]]) -> str:
             ref = _field(part, "image_url")
             url = _field(ref, "url") if ref is not None and not isinstance(ref, str) else ref
             match = _DATA_URL.match(str(url or ""))
-            if match and _valid_base64(match.group("data")):
-                images.append({"mimeType": match.group("mime"), "data": match.group("data").strip()})
+            data = "".join(match.group("data").split()) if match else ""
+            if match and _valid_base64(data):
+                images.append({"mimeType": match.group("mime"), "data": data})
                 parts.append(f"[image #{len(images)} attached below]")
+            elif str(url).lower().startswith("data:"):
+                parts.append("[invalid inline image omitted]")
             elif url:
                 parts.append(f"[image: {url}]")
         else:
@@ -137,8 +157,7 @@ def _render_content(content: Any, images: list[dict[str, str]]) -> str:
 
 def _valid_base64(data: str) -> bool:
     try:
-        base64.b64decode(data[:4096] + "=" * (-len(data[:4096]) % 4), validate=False)
-        return True
+        return bool(base64.b64decode(data, validate=True))
     except (binascii.Error, ValueError):
         return False
 
@@ -190,7 +209,7 @@ def render_request(messages: Iterable[Any] | None, tools: Iterable[Any] | None =
         else:
             conversation.append(f"<user>\n{body}\n</user>")
 
-    specs = tool_specs(tools)
+    specs, required = _select_tools(tools, tool_choice)
     sections = [
         "This message is a request from Hermes Agent. Write the next assistant turn of the "
         "conversation below, following the Hermes system instructions.",
@@ -205,11 +224,13 @@ def render_request(messages: Iterable[Any] | None, tools: Iterable[Any] | None =
                         + "\n</hermes_tools>")
     sections.append("<conversation>\n" + "\n\n".join(conversation) + "\n</conversation>")
     sections.append(_turn_instruction(tool_choice, bool(specs)))
-    return RenderedPrompt("\n\n".join(sections), images)
+    return RenderedPrompt("\n\n".join(sections), images, specs, required)
 
 
 def _turn_instruction(tool_choice: Any, has_tools: bool) -> str:
     text = "Now write the next assistant message."
+    if tool_choice == "none" or _field(tool_choice, "type") == "none":
+        return text + " Do not call any tool in this turn: answer directly."
     if not has_tools:
         return text + " No tools are available in this turn: answer directly."
     choice = tool_choice
@@ -218,8 +239,6 @@ def _turn_instruction(tool_choice: Any, has_tools: bool) -> str:
         if name:
             return text + f" You must call the tool {name!r} in this turn."
         choice = _field(choice, "type")
-    if choice == "none":
-        return text + " Do not call any tool in this turn: answer directly."
     if choice in ("required", "any"):
         return text + " You must call at least one tool in this turn."
     return text + " Call tools only when they are needed; otherwise answer directly."
@@ -273,14 +292,13 @@ def _normalize_call(obj: Any) -> tuple[str | None, str, str] | None:
         # the arguments (seen from GLM on long write_file calls).
         args = {k: v for k, v in source.items() if k not in _CALL_KEYS}
     if isinstance(args, str):
-        text = args.strip() or "{}"
         try:
-            json.loads(text)
+            args = json.loads(args.strip() or "{}")
         except ValueError:
-            pass  # Hermes reports the malformed arguments back to the model
-        arguments = text
-    else:
-        arguments = json.dumps(args if args is not None else {}, ensure_ascii=False)
+            return None
+    if not isinstance(args, Mapping):
+        return None
+    arguments = json.dumps(args, ensure_ascii=False)
     call_id = obj.get("id") if isinstance(obj.get("id"), str) else None
     return call_id, name.strip(), arguments
 
@@ -328,19 +346,19 @@ def _bare_calls(text: str, tool_names: set[str]) -> list[Any] | None:
     return values
 
 
-def parse_reply(text: str, tool_names: Iterable[str] = (), reserved_ids: Iterable[str] = ()) -> ParsedReply:
+def parse_reply(text: str, tool_names: Iterable[str] | None = None, reserved_ids: Iterable[str] = ()) -> ParsedReply:
     """Split a model reply into visible content and tool calls.
 
-    Fenced ``hermes`` blocks are always calls. A reply that is only JSON call objects is read
+    An explicit tool list restricts fenced calls. A reply that is only JSON call objects is read
     as calls too, but only when every name is one of ``tool_names`` (so a JSON answer stays an answer).
     """
-    names = {n for n in tool_names if n}
+    names = set(tool_names or ())
     used = set(reserved_ids)
     calls: list[ParsedCall] = []
 
     def add(value: Any) -> None:
         normalized = _normalize_call(value)
-        if normalized is None:
+        if normalized is None or (tool_names is not None and normalized[1] not in names):
             return
         call_id, name, arguments = normalized
         if not call_id or call_id in used:
@@ -351,16 +369,19 @@ def parse_reply(text: str, tool_names: Iterable[str] = (), reserved_ids: Iterabl
     spans = _tagged_spans(text or "")
     if spans:
         pieces: list[str] = []
-        cursor = 0
+        cursor = malformed = 0
         for start, end, value in spans:
             pieces.append(text[cursor:start])
-            if value is not None:
-                for item in value if isinstance(value, list) else [value]:
-                    add(item)
+            items = value if isinstance(value, list) else [value]
+            before = len(calls)
+            for item in items:
+                add(item)
+            if not items or len(calls) - before != len(items):
+                malformed += 1
             cursor = end
         pieces.append(text[cursor:])
         content = "\n\n".join(p.strip() for p in pieces if p.strip())
-        return ParsedReply(content, calls, sum(1 for _, _, value in spans if value is None))
+        return ParsedReply(content, calls, malformed)
     if names and (bare := _bare_calls(text or "", names)) is not None:
         for value in bare:
             add(value)
@@ -389,11 +410,9 @@ class StreamFilter:
         return self._emitted
 
     def feed(self, delta: str) -> str:
-        if not delta:
+        if not delta or self._held:
             return ""
         self._text += delta
-        if self._held:
-            return ""
         text = self._text
         if not self._emitted:
             head = text.lstrip()

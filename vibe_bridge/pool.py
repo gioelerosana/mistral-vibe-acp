@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-from .config import MIN_VIBE_VERSION, INSTALL_HINT
+from .config import INSTALL_HINT, MIN_VIBE_VERSION, VibeVersionTooOld
 from .rpc import VibeConnection
 
 logger = logging.getLogger("hermes.mistral_vibe_acp")
@@ -65,9 +65,29 @@ class VibePool:
         self._retired: list[_Slot] = []  # stale processes still finishing a turn
         self._reaper: threading.Timer | None = None
 
+    def configure(self, *, idle_seconds: float | None = None, max_processes: int | None = None) -> None:
+        """Thread-safely update pool limits."""
+        with self._lock:
+            if idle_seconds is not None:
+                self.idle_seconds = idle_seconds
+            if max_processes is not None:
+                self.max_processes = max(1, max_processes)
+
     @contextmanager
-    def lease(self, argv: Sequence[str], env: Mapping[str, str], *, cwd: str | None, timeout: float,
-              warm: bool = True, fingerprint: Any = None) -> Iterator[VibeConnection]:
+    def lease(
+        self,
+        argv: Sequence[str],
+        env: Mapping[str, str],
+        *,
+        cwd: str | None,
+        timeout: float,
+        warm: bool = True,
+        fingerprint: Any = None,
+        cancel: threading.Event | None = None,
+        on_cancel: Callable[[], BaseException] | None = None,
+    ) -> Iterator[VibeConnection]:
+        if cancel is not None and cancel.is_set():
+            raise (on_cancel() if on_cancel else RuntimeError("Mistral Vibe turn cancelled"))
         if not warm:
             conn = self._spawn(argv, env, cwd, timeout)
             try:
@@ -76,7 +96,7 @@ class VibePool:
                 conn.close()
             return
         key = launch_key(argv, env, cwd)
-        slot = self._acquire(key, argv, env, cwd, timeout, fingerprint)
+        slot = self._acquire(key, argv, env, cwd, timeout, fingerprint, cancel=cancel, on_cancel=on_cancel)
         try:
             yield slot.conn
         finally:
@@ -133,19 +153,32 @@ class VibePool:
         if conn.agent_version and conn.agent_version < MIN_VIBE_VERSION:
             version = ".".join(map(str, conn.agent_version))
             conn.close()
-            raise RuntimeError(
+            raise VibeVersionTooOld(
                 f"Mistral Vibe {version} is too old for this plugin (needs "
-                f"{'.'.join(map(str, MIN_VIBE_VERSION))} or newer). {INSTALL_HINT}")
+                f"{'.'.join(map(str, MIN_VIBE_VERSION))} or newer). {INSTALL_HINT}"
+            )
         return conn
 
     def _stop(self, conn: VibeConnection, why: str) -> None:
         logger.info("Stopping Mistral Vibe ACP process (pid %s): %s", conn.pid, why)
         conn.close()
 
-    def _acquire(self, key: str, argv: Sequence[str], env: Mapping[str, str], cwd: str | None,
-                 timeout: float, fingerprint: Any = None) -> _Slot:
+    def _acquire(
+        self,
+        key: str,
+        argv: Sequence[str],
+        env: Mapping[str, str],
+        cwd: str | None,
+        timeout: float,
+        fingerprint: Any = None,
+        *,
+        cancel: threading.Event | None = None,
+        on_cancel: Callable[[], BaseException] | None = None,
+    ) -> _Slot:
         deadline = time.monotonic() + timeout
         while True:
+            if cancel is not None and cancel.is_set():
+                raise (on_cancel() if on_cancel else RuntimeError("Mistral Vibe turn cancelled"))
             stale: VibeConnection | None = None
             with self._lock:
                 slot = self._slots.get(key)
@@ -177,11 +210,17 @@ class VibePool:
                 self._stop(stale, "replaced by a fresh one")
             if not owner:
                 # Another thread is starting this process: wait for it instead of starting a second one.
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not starting.wait(remaining):
-                    raise TimeoutError("Timed out waiting for Mistral Vibe ACP to start")
+                while not starting.is_set():
+                    if cancel is not None and cancel.is_set():
+                        raise (on_cancel() if on_cancel else RuntimeError("Mistral Vibe turn cancelled"))
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Timed out waiting for Mistral Vibe ACP to start")
+                    starting.wait(min(0.05, remaining) if cancel is not None else remaining)
                 continue
             try:
+                if cancel is not None and cancel.is_set():
+                    raise (on_cancel() if on_cancel else RuntimeError("Mistral Vibe turn cancelled"))
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("Timed out starting Mistral Vibe ACP")
@@ -214,7 +253,7 @@ class VibePool:
 
     def _schedule_reap(self) -> None:
         with self._lock:
-            if self._reaper is not None or not self._slots:
+            if self._reaper is not None or (not self._slots and not self._retired):
                 return
             self._reaper = threading.Timer(min(60.0, max(1.0, self.idle_seconds / 4)), self._reap)
             self._reaper.daemon = True
@@ -228,6 +267,10 @@ class VibePool:
             for key, slot in list(self._slots.items()):
                 if not slot.conn.alive or (slot.active == 0 and now - slot.last_used >= self.idle_seconds):
                     del self._slots[key]
+                    stale.append(slot.conn)
+            for slot in list(self._retired):
+                if slot.active == 0:
+                    self._retired.remove(slot)
                     stale.append(slot.conn)
         for conn in stale:
             self._stop(conn, "idle")

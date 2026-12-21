@@ -13,24 +13,32 @@ import json
 import logging
 import os
 import queue
-import signal
 import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import Future
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
+from contextlib import suppress
 from typing import Any
+
+from .config import parse_version, redact_secrets
+from .process_tree import kill_process_tree, own_process_group, unreaped
 
 logger = logging.getLogger("hermes.mistral_vibe_acp")
 
 PROTOCOL_VERSION = 1
-CLIENT_INFO = {"name": "hermes-agent", "title": "Hermes Agent (Mistral Vibe ACP bridge)", "version": "1.0.0"}
+CLIENT_INFO = {"name": "hermes-agent", "title": "Hermes Agent (Mistral Vibe ACP bridge)", "version": "0.1.1"}
 
 #: ACP's "authentication required" error.
 ACP_AUTH_REQUIRED = -32000
 METHOD_NOT_FOUND = -32601
+
+#: Maximum seconds a single stdin pipe write may block before the child is treated as wedged.
+WRITE_TIMEOUT = 15.0
+#: Maximum characters retained per stderr line.
+_MAX_STDERR_LINE = 2000
 
 
 class AcpError(RuntimeError):
@@ -70,9 +78,29 @@ class PendingRequest:
         """Block up to ``timeout`` for the reply (or the connection's death); True once it is in."""
         return self._waiter.event.wait(timeout)
 
-    def wait(self, timeout: float | None) -> Any:
-        if not self._waiter.event.wait(timeout):
-            raise TimeoutError(f"Timed out waiting for Mistral Vibe ACP {self.method}")
+    def wait(
+        self,
+        timeout: float | None,
+        *,
+        cancel: threading.Event | None = None,
+        on_cancel: Callable[[], BaseException] | None = None,
+    ) -> Any:
+        if cancel is None:
+            if not self._waiter.event.wait(timeout):
+                raise TimeoutError(f"Timed out waiting for Mistral Vibe ACP {self.method}")
+        else:
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while not self._waiter.event.is_set():
+                if cancel.is_set():
+                    raise (on_cancel() if on_cancel else RuntimeError("Mistral Vibe request cancelled"))
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"Timed out waiting for Mistral Vibe ACP {self.method}")
+                    slice_s = min(0.05, remaining)
+                else:
+                    slice_s = 0.05
+                self._waiter.event.wait(slice_s)
         reply = self._waiter.reply
         if reply is None:
             raise ConnectionLost(self._conn.exit_report())
@@ -87,15 +115,59 @@ class PendingRequest:
         self._conn._forget(self.id)
 
 
+class _StdinWatch:
+    """One lightweight watchdog thread per connection to unblock a wedged stdin pipe write.
+
+    If a child stops draining stdin and fills the OS pipe buffer, a blocking write inside
+    ``_write_lock`` would deadlock every concurrent session on the connection. Recording each
+    write's start time on one reusable thread avoids spawning a timer per JSON-RPC frame.
+    """
+
+    def __init__(self, timeout: float, on_stall: Callable[[], None]) -> None:
+        self._timeout = timeout
+        self._on_stall = on_stall
+        self._began: float | None = None
+        self._done = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.stalled = threading.Event()
+
+    def __enter__(self) -> _StdinWatch:
+        self._began = time.monotonic()
+        if self._thread is None and not self._done.is_set():
+            self._thread = threading.Thread(target=self._run, name="vibe-acp-stdin-watch", daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self._began = None
+
+    def _run(self) -> None:
+        wait = self._timeout
+        while not self._done.wait(wait):
+            began = self._began
+            wait = self._timeout if began is None else began + self._timeout - time.monotonic()
+            if wait <= 0:
+                self.stalled.set()
+                try:
+                    self._on_stall()
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+
+    def stop(self) -> None:
+        self._done.set()
+
+
 # ── child lifetime ───────────────────────────────────────────
 # A child must not outlive Hermes. When Hermes exits, even by SIGKILL, the kernel closes the
 # child's stdin and ``vibe-acp`` exits on that EOF (it also takes its ``vibe-background`` helper
 # with it). On Linux the child additionally gets PR_SET_PDEATHSIG, for a child too wedged to read
 # its stdin. The signal is SIGKILL: a vibe-acp waiting on a hung model API call turns SIGTERM into
 # a graceful shutdown that waits for that call forever (seen live), and with Hermes gone nobody
-# needs its output; its vibe-background helper exits when vibe-acp does. That signal fires when the *thread* that started the child ends, not the process, so
-# children are started from one long-lived thread, and through a tiny exec wrapper instead of a
-# ``preexec_fn`` (which can deadlock in a threaded program like Hermes).
+# needs its output; its vibe-background helper exits when vibe-acp does. That signal fires when the
+# *thread* that started the child ends, not the process, so children are started from one long-lived
+# thread, and through a tiny exec wrapper instead of a ``preexec_fn`` (which can deadlock in a
+# threaded program like Hermes).
 _PDEATHSIG_EXEC = (
     "import ctypes,os,sys\n"
     "ctypes.CDLL(None,use_errno=True).prctl(1,9,0,0,0)\n"  # PR_SET_PDEATHSIG, SIGKILL
@@ -116,7 +188,7 @@ class _Spawner:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._jobs: queue.SimpleQueue[tuple[Callable[[], Any], Future]] = queue.SimpleQueue()
+        self._jobs: queue.SimpleQueue[tuple[Callable[[], Any], Future[Any]]] = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
 
     def run(self, job: Callable[[], Any]) -> Any:
@@ -126,7 +198,7 @@ class _Spawner:
                 self._thread.start()
         if threading.current_thread() is self._thread:
             return job()
-        future: Future = Future()
+        future: Future[Any] = Future()
         self._jobs.put((job, future))
         return future.result()
 
@@ -146,12 +218,13 @@ class VibeConnection:
     """A live ``vibe-acp`` process. Thread-safe; use :meth:`start` once before anything else."""
 
     def __init__(self, argv: Sequence[str], *, env: Mapping[str, str], cwd: str | None = None,
-                 popen: Callable[..., subprocess.Popen] = subprocess.Popen) -> None:
+                 popen: Callable[..., subprocess.Popen[Any]] = subprocess.Popen,
+                 write_timeout: float = WRITE_TIMEOUT) -> None:
         self.argv = list(argv)
         self._env = dict(env)
         self._cwd = cwd
         self._popen = popen
-        self._proc: subprocess.Popen | None = None
+        self._proc: subprocess.Popen[Any] | None = None
         self._ids = itertools.count(1)
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -161,6 +234,7 @@ class VibeConnection:
         self._dead = threading.Event()
         self._reader: threading.Thread | None = None
         self._stderr_reader: threading.Thread | None = None
+        self._stdin_watch = _StdinWatch(write_timeout, self._on_write_stall)
         self.init_result: dict[str, Any] = {}
         self.agent_version: tuple[int, ...] = ()
         self.started_at = 0.0
@@ -178,12 +252,8 @@ class VibeConnection:
         kwargs: dict[str, Any] = dict(
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=self._env, cwd=self._cwd, bufsize=0,
+            **own_process_group(),
         )
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        else:
-            # Own process group: a Ctrl-C in Hermes' terminal must not kill the shared child mid-request.
-            kwargs["start_new_session"] = True
         argv = pdeathsig_argv(self.argv) if self._popen is subprocess.Popen else list(self.argv)
         self._proc = SPAWNER.run(lambda: self._popen(argv, **kwargs))
         self._reader = threading.Thread(target=self._read_stdout, name="vibe-acp-stdout", daemon=True)
@@ -203,8 +273,6 @@ class VibeConnection:
             raise
         self.init_result = result if isinstance(result, dict) else {}
         info = self.init_result.get("agentInfo") or {}
-        from .config import parse_version
-
         self.agent_version = parse_version(str(info.get("version") or ""))
         logger.info("Mistral Vibe ACP %s ready in %.2fs (pid %s)", info.get("version") or "?",
                     time.monotonic() - started, self.pid)
@@ -222,39 +290,57 @@ class VibeConnection:
         if self._stderr_reader is not None:
             self._stderr_reader.join(timeout=1.0)
         code = self._proc.poll() if self._proc is not None else None
-        tail = "\n".join(line for line in self._stderr if line.strip())[-2000:]
+        tail = redact_secrets("\n".join(line for line in self._stderr if line.strip())[-2000:])
         status = f"exit code {code}" if code is not None else "pipes closed"
         return f"Mistral Vibe ACP process ended ({status})" + (f": {tail}" if tail else "")
 
-    def close(self) -> None:
-        """Stop the child: EOF on stdin first (vibe-acp's own clean exit), then SIGTERM, then SIGKILL
-        to its whole process group (it runs in its own session)."""
+    def _on_write_stall(self) -> None:
         proc = self._proc
+        logger.warning("Mistral Vibe ACP stdin write stalled (pid %s); terminating process tree", self.pid)
+        self._mark_dead()
+        if proc is not None and isinstance(proc, subprocess.Popen):
+            kill_process_tree(proc)
+
+    def close(self) -> None:
+        """Stop the child: EOF on stdin first (vibe-acp's clean exit), then SIGTERM, then kill the
+        whole process tree (safe against PID reuse via ``unreaped``)."""
+        proc = self._proc
+        self._stdin_watch.stop()
+        with self._state_lock:
+            self._spares.clear()
         self._mark_dead()
         if proc is None:
             return
         try:
-            if proc.stdin is not None:
+            if proc.stdin is not None and not proc.stdin.closed:
                 proc.stdin.close()
         except OSError:
             pass
+        exited = False
         try:
             proc.wait(timeout=1.0)
-            return
+            exited = True
         except Exception:  # noqa: BLE001
             pass
-        try:
-            proc.terminate()
-            proc.wait(timeout=3)
-        except Exception:  # noqa: BLE001
+        if not exited:
             try:
-                if os.name != "nt":
-                    os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    proc.kill()
-                proc.wait(timeout=2)
+                proc.terminate()
+                proc.wait(timeout=2.0)
+                exited = True
             except Exception:  # noqa: BLE001
                 pass
+        if not exited or (os.name != "nt" and isinstance(proc, subprocess.Popen) and unreaped(proc)):
+            if isinstance(proc, subprocess.Popen):
+                kill_process_tree(proc)
+            else:
+                with suppress(Exception):
+                    proc.kill()
+            with suppress(Exception):
+                proc.wait(timeout=2.0)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None and not pipe.closed:
+                with suppress(OSError):
+                    pipe.close()
 
     # ── spare sessions ───────────────────────────────────────
     def take_spare(self, cwd: str, max_age: float) -> dict[str, Any] | None:
@@ -301,10 +387,18 @@ class VibeConnection:
             raise
         return PendingRequest(self, method, request_id, waiter)
 
-    def request(self, method: str, params: Mapping[str, Any], *, timeout: float | None) -> Any:
+    def request(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        *,
+        timeout: float | None,
+        cancel: threading.Event | None = None,
+        on_cancel: Callable[[], BaseException] | None = None,
+    ) -> Any:
         pending = self.send_request(method, params)
         try:
-            return pending.wait(timeout)
+            return pending.wait(timeout, cancel=cancel, on_cancel=on_cancel)
         finally:
             pending.forget()
 
@@ -337,19 +431,24 @@ class VibeConnection:
         proc = self._proc
         if proc is None or proc.stdin is None:
             raise ConnectionLost("Mistral Vibe ACP process is not running")
-        data = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        data = (json.dumps(message, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
         with self._write_lock:
+            if self._dead.is_set():
+                raise ConnectionLost(self.exit_report())
             try:
-                remaining = memoryview(data)
-                while remaining:
-                    written = proc.stdin.write(remaining)
-                    if not written:
-                        raise BrokenPipeError("Vibe ACP stdin closed")
-                    remaining = remaining[written:]
-                proc.stdin.flush()
+                with self._stdin_watch:
+                    remaining = memoryview(data)
+                    while remaining:
+                        written = proc.stdin.write(remaining)
+                        if not written:
+                            raise BrokenPipeError("Vibe ACP stdin closed")
+                        remaining = remaining[written:]
+                    proc.stdin.flush()
             except (BrokenPipeError, OSError, ValueError) as exc:
                 self._mark_dead()
                 raise ConnectionLost(self.exit_report()) from exc
+            if self._stdin_watch.stalled.is_set():
+                raise ConnectionLost("Mistral Vibe ACP stdin write stalled")
 
     def _read_stdout(self) -> None:
         proc = self._proc
@@ -362,7 +461,7 @@ class VibeConnection:
                 try:
                     message = json.loads(line)
                 except ValueError:
-                    self._stderr.append(line)  # stray stdout text: keep it for the exit report
+                    self._stderr.append(line[:_MAX_STDERR_LINE])  # stray stdout text: keep it for the exit report
                     continue
                 if isinstance(message, dict):
                     self._dispatch(message)
@@ -376,7 +475,7 @@ class VibeConnection:
         assert proc is not None and proc.stderr is not None
         try:
             for raw in iter(proc.stderr.readline, b""):
-                self._stderr.append(raw.decode("utf-8", errors="replace").rstrip())
+                self._stderr.append(raw.decode("utf-8", errors="replace").rstrip()[:_MAX_STDERR_LINE])
         except Exception:  # noqa: BLE001
             pass
 
@@ -388,8 +487,9 @@ class VibeConnection:
             elif method == "session/update":
                 params = message.get("params") or {}
                 update = params.get("update") or {}
-                if update.get("sessionUpdate") == "usage_update" and type(update.get("size")) is int:
-                    self.context_size = update["size"]
+                size = update.get("size")
+                if update.get("sessionUpdate") == "usage_update" and type(size) is int and size > 0:
+                    self.context_size = size
                 with self._state_lock:
                     handler = self._handlers.get(str(params.get("sessionId") or ""))
                 if handler is not None:
@@ -427,6 +527,7 @@ class VibeConnection:
         if self._dead.is_set():
             return
         self._dead.set()
+        self._stdin_watch.stop()
         with self._state_lock:
             waiters = list(self._waiters.values())
             handlers = list(self._handlers.values())

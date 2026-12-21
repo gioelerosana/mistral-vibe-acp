@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+import html
 import json
+import logging
+import math
 import re
 import uuid
 from collections.abc import Iterable, Mapping
@@ -19,6 +22,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .native import EQUIVALENTS
+
+logger = logging.getLogger("hermes.mistral_vibe_acp")
 
 # A fenced code block, not an XML-like tag. Served models turn tag-shaped calls into native function
 # calls: ``<tool_call>`` is a special token of GLM's (and Qwen's) template, so the reply came back
@@ -30,6 +35,7 @@ CLOSE_TAG = "```"
 _DATA_URL = re.compile(r"^data:(?P<mime>image/[\w.+-]+);base64,(?P<data>.+)$", re.DOTALL)
 _FENCE_OPEN = re.compile(r"```[ \t]*(?:json|hermes|tool_call|tool)?[ \t]*\n?", re.IGNORECASE)
 _DECODER = json.JSONDecoder()
+_UNPARSED_ARGUMENTS_CAP = 2000
 
 CALL_FORMAT = (
     "To call a tool, write a fenced block like this in your reply text (it is not one of your "
@@ -39,6 +45,25 @@ CALL_FORMAT = (
     "matches the tool's parameters schema. After your tool calls, stop and wait: Hermes runs them "
     "and sends you the results in the next request. Never write a tool result yourself."
 )
+
+
+def _sanitize_json(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, Mapping):
+        return {str(k): _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json(v) for v in value]
+    if isinstance(value, tuple):
+        return [_sanitize_json(v) for v in value]
+    return value
+
+
+def _safe_json_dumps(value: Any, *, separators: tuple[str, str] | None = None) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, separators=separators, allow_nan=False)
+    except ValueError:
+        return json.dumps(_sanitize_json(value), ensure_ascii=False, separators=separators, allow_nan=False)
 
 
 def forwarding_note(tool_names: Iterable[str]) -> str:
@@ -140,15 +165,18 @@ def _render_content(content: Any, images: list[dict[str, str]]) -> str:
             parts.append(str(_field(part, "text") or ""))
         elif kind in ("image_url", "input_image"):
             ref = _field(part, "image_url")
-            url = _field(ref, "url") if ref is not None and not isinstance(ref, str) else ref
-            match = _DATA_URL.match(str(url or ""))
+            url = _field(ref, "url") if isinstance(ref, Mapping) or (ref is not None and not isinstance(ref, str)) else ref
+            if not isinstance(url, str) or not url.strip():
+                parts.append("[invalid inline image omitted]")
+                continue
+            match = _DATA_URL.match(url)
             data = "".join(match.group("data").split()) if match else ""
             if match and _valid_base64(data):
                 images.append({"mimeType": match.group("mime"), "data": data})
                 parts.append(f"[image #{len(images)} attached below]")
-            elif str(url).lower().startswith("data:"):
+            elif url.lower().startswith("data:"):
                 parts.append("[invalid inline image omitted]")
-            elif url:
+            else:
                 parts.append(f"[image: {url}]")
         else:
             parts.append(f"[{kind or 'unknown'} content omitted]")
@@ -166,13 +194,30 @@ def _call_parts(call: Any) -> tuple[str, str, Any]:
     fn = _field(call, "function")
     name = str(_field(fn, "name") or "") if fn is not None else ""
     raw = _field(fn, "arguments") if fn is not None else None
-    args: Any = raw
-    if isinstance(raw, str):
-        try:
-            args = json.loads(raw) if raw.strip() else {}
-        except ValueError:
-            args = raw
-    return str(_field(call, "id") or ""), name, {} if args is None else args
+    args: Any
+    if raw is None:
+        args = {}
+    elif isinstance(raw, str):
+        if not raw.strip():
+            args = {}
+        else:
+            try:
+                parsed = json.loads(raw)
+            except ValueError as err:
+                logger.warning("Malformed JSON in replayed tool_calls arguments (%s); preserving bounded raw text", err)
+                args = {"_unparsed_arguments": raw[:_UNPARSED_ARGUMENTS_CAP]}
+            else:
+                if isinstance(parsed, Mapping):
+                    args = parsed
+                else:
+                    logger.warning("Replayed tool_calls arguments are JSON %s, not an object; preserving bounded raw text",
+                                   type(parsed).__name__)
+                    args = {"_unparsed_arguments": raw[:_UNPARSED_ARGUMENTS_CAP]}
+    elif isinstance(raw, Mapping):
+        args = raw
+    else:
+        args = {"_unparsed_arguments": str(raw)[:_UNPARSED_ARGUMENTS_CAP]}
+    return str(_field(call, "id") or ""), name, args
 
 
 def render_request(messages: Iterable[Any] | None, tools: Iterable[Any] | None = None,
@@ -198,12 +243,14 @@ def render_request(messages: Iterable[Any] | None, tools: Iterable[Any] | None =
                 call_id, name, args = _call_parts(call)
                 names[call_id] = name
                 payload = {"id": call_id, "name": name, "arguments": args}
-                lines.append(OPEN_TAG + "\n" + json.dumps(payload, ensure_ascii=False) + "\n" + CLOSE_TAG)
+                lines.append(OPEN_TAG + "\n" + _safe_json_dumps(payload) + "\n" + CLOSE_TAG)
             conversation.append("<assistant>\n" + "\n".join(lines) + "\n</assistant>")
         elif role in ("tool", "function"):
             call_id = str(_field(row, "tool_call_id") or "")
             name = names.get(call_id) or str(_field(row, "name") or "")
-            conversation.append(f'<tool_result id="{call_id}" name="{name}">\n{body}\n</tool_result>')
+            safe_id = html.escape(call_id, quote=True)
+            safe_name = html.escape(name, quote=True)
+            conversation.append(f'<tool_result id="{safe_id}" name="{safe_name}">\n{body}\n</tool_result>')
         elif role in ("system", "developer"):
             conversation.append(f"<system>\n{body}\n</system>")
         else:
@@ -217,7 +264,7 @@ def render_request(messages: Iterable[Any] | None, tools: Iterable[Any] | None =
     if system:
         sections.append("<hermes_system_instructions>\n" + "\n\n".join(system) + "\n</hermes_system_instructions>")
     if specs:
-        tool_lines = "\n".join(json.dumps(spec, ensure_ascii=False, separators=(",", ":")) for spec in specs)
+        tool_lines = "\n".join(_safe_json_dumps(spec, separators=(",", ":")) for spec in specs)
         note = forwarding_note(spec["name"] for spec in specs)
         sections.append("<hermes_tools>\nTools Hermes can run for you, one JSON schema per line:\n"
                         + tool_lines + "\n\n" + CALL_FORMAT + ("\n" + note if note else "")
@@ -298,7 +345,7 @@ def _normalize_call(obj: Any) -> tuple[str | None, str, str] | None:
             return None
     if not isinstance(args, Mapping):
         return None
-    arguments = json.dumps(args, ensure_ascii=False)
+    arguments = _safe_json_dumps(args)
     call_id = obj.get("id") if isinstance(obj.get("id"), str) else None
     return call_id, name.strip(), arguments
 
@@ -408,6 +455,10 @@ class StreamFilter:
     @property
     def emitted(self) -> str:
         return self._emitted
+
+    @property
+    def held(self) -> bool:
+        return self._held
 
     def feed(self, delta: str) -> str:
         if not delta or self._held:

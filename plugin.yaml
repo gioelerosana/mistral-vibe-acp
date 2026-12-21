@@ -1,6 +1,74 @@
 name: mistral-vibe-acp
 kind: model-provider
-version: "1.0.0"
+version: "0.1.1"
+manifest_version: 2
 description: Use your signed-in Mistral Vibe CLI as Hermes' model over ACP (stock vibe-acp, no patching); Hermes runs the tools.
 author: JoelShepard
 requires_hermes: ">=0.23.4"
+tags: [model-provider, mistral, vibe, acp]
+optional_env:
+  - HERMES_VIBE_ACP_COMMAND
+  - HERMES_VIBE_ACP_ARGS
+  - HERMES_VIBE_MAX_CONCURRENT
+  - HERMES_VIBE_MAX_PROCESSES
+  - HERMES_VIBE_STALL_SECONDS
+  - HERMES_VIBE_IDLE_SECONDS
+  - HERMES_VIBE_WARM
+  - HERMES_VIBE_PASS_ENV
+  - HERMES_VIBE_KEEP_MISTRAL_API_KEY
+  - HERMES_VIBE_TELEMETRY
+  - VIBE_HOME
+external_dependencies:
+  - name: vibe-acp
+    check: "vibe-acp --version"
+    install: "uv tool install mistral-vibe"
+config_schema:
+  max_concurrent:
+    type: int
+    default: 4
+    label: Concurrent model turns
+    description: >-
+      Maximum number of concurrent Mistral Vibe turns across subagents, auxiliary calls and
+      profiles in one Hermes process. Extra calls wait fairly in a FIFO queue within their own
+      timeout; 0 disables the cap. Control probes (/model, status) do not consume a slot.
+  max_processes:
+    type: int
+    default: 4
+    label: Warm Vibe processes
+    description: >-
+      Maximum warm vibe-acp processes kept alive at once (one per active model and thinking level,
+      about 270 MB each). Least-recently-used idle processes are evicted first.
+  stall_seconds:
+    type: int
+    default: 120
+    label: Stall watchdog timeout (seconds)
+    description: >-
+      Cancel and retry a turn after this many seconds with no model output (text, thinking, or
+      tool calls). 0 disables the watchdog.
+  idle_seconds:
+    type: int
+    default: 1800
+    label: Idle warm timeout (seconds)
+    description: >-
+      Stop an unused warm vibe-acp process after this many seconds of inactivity.
+  warm_pool:
+    type: bool
+    default: true
+    label: Keep warm Vibe processes
+    description: >-
+      Keep vibe-acp processes warm between requests (each turn still runs in a fresh ACP session).
+      Turn off to spawn a fresh process per request.
+  vibe_telemetry:
+    type: bool
+    default: false
+    label: Vibe telemetry
+    description: >-
+      Allow Mistral Vibe child processes to send telemetry. Off by default unless enabled here or
+      via VIBE_ENABLE_TELEMETRY / HERMES_VIBE_TELEMETRY.
+  keep_mistral_api_key:
+    type: bool
+    default: false
+    label: Pass MISTRAL_API_KEY to Vibe
+    description: >-
+      Forward MISTRAL_API_KEY from Hermes' environment into Vibe. Off by default so Vibe uses its
+      own sign-in from `vibe --setup` instead of billing an API key Hermes holds for another use.

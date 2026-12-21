@@ -118,10 +118,12 @@ as a `VIBE_MODELS` override, so each model and level pair runs in its own warm p
 
 - **Stock `vibe-acp`, set up from outside.** The plugin starts `vibe-acp` with `VIBE_*` environment
   overrides, which Vibe reads as a config layer. Your `~/.vibe/config.toml` is never written. These
-  overrides select a bundled agent profile (`vibe_bridge/agents/hermes-acp-backend.toml`). That
-  profile uses Vibe's minimal prompt, matches no tool, and tells the model to use Hermes's tools. MCP, skills,
-  subagents, project context, session logging, title generation and auto-update are turned off
-  for these processes.
+  overrides select a bundled agent profile (`vibe_bridge/agents/hermes-acp-backend.toml`), which is
+  also embedded in memory so a temp-directory cleanup of Hermes' frozen plugin copy cannot disable
+  tool isolation. That profile uses Vibe's minimal prompt, matches no tool, and tells the model to
+  use Hermes's tools. MCP, skills, Vibe plugins, subagents, auto-approve/permission-bypass flags,
+  filesystem watchers, project context, session logging, title generation, telemetry (by default),
+  and auto-update are turned off for these processes.
 - **Tool bridge.** Each Hermes request is rendered as one prompt: system instructions, the tool
   list, and the conversation, including earlier tool calls and their results. The model answers
   with fenced ` ```hermes ` blocks holding `{"name": …, "arguments": {…}}`. These are parsed back into
@@ -191,14 +193,20 @@ which covers a `vibe-acp` stuck on a hung API call.
 | `HERMES_VIBE_ACP_ARGS` | – | Extra arguments (shell-split) |
 | `HERMES_VIBE_IDLE_SECONDS` | `1800` | Stop a warm process after this long unused |
 | `HERMES_VIBE_MAX_PROCESSES` | `4` | Warm processes kept (one per model and thinking level in use; about 270 MB each) |
+| `HERMES_VIBE_MAX_CONCURRENT` | `4` | Max concurrent model turns per Hermes process (`0`: unlimited; queued turns wait fairly within timeout) |
 | `HERMES_VIBE_STALL_SECONDS` | `120` | Cancel and retry a turn after this long with no model output (`0`: off) |
 | `HERMES_VIBE_WARM` | `1` | `0` starts a process per request |
+| `HERMES_VIBE_TELEMETRY` | `0` | `1` allows Vibe telemetry (off by default unless `VIBE_ENABLE_TELEMETRY` is exported) |
 | `HERMES_VIBE_PASS_ENV` | – | Extra variable names (comma-separated) to pass to Vibe |
 | `HERMES_VIBE_KEEP_MISTRAL_API_KEY` | `0` | `1` passes `MISTRAL_API_KEY` to Vibe |
 
+These knobs can also be set under `plugins.entries.mistral-vibe-acp.settings` in Hermes' `config.yaml` (environment variables take precedence).
+
 `vibe-acp` gets only a short allowlist of the Hermes environment: `PATH`, `HOME`, locale,
 proxy and CA variables, `VIBE_*`, `MISTRAL_*`, and the API-key variables named by your Vibe
-providers. Hermes's own secrets are not passed. `MISTRAL_API_KEY` is dropped unless you opt in, so
+providers. Hermes's own secrets and secret-source vault bootstrap tokens (such as
+`OP_SERVICE_ACCOUNT_TOKEN` and `BWS_ACCESS_TOKEN`) are always stripped, even if listed in
+`VIBE_PROVIDERS` or `HERMES_VIBE_PASS_ENV`. `MISTRAL_API_KEY` is dropped unless you opt in, so
 Vibe uses its own login and does not bill a different key without you noticing.
 
 ## Limits

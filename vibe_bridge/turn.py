@@ -7,13 +7,14 @@ between requests; the session is closed afterwards.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from .config import LOGIN_HINT
+from .config import LOGIN_HINT, redact_secrets
 from .rpc import ACP_AUTH_REQUIRED, AcpError, ConnectionLost, VibeConnection
 
 logger = logging.getLogger("hermes.mistral_vibe_acp")
@@ -33,15 +34,39 @@ SPARE_MAX_AGE = 300.0
 class VibeTurnError(RuntimeError):
     """A failed turn. ``status_code`` follows HTTP meaning so Hermes' retry/failover logic can classify it."""
 
-    def __init__(self, message: str, *, status_code: int | None = None, retryable: bool = True) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retryable: bool = True,
+        resets_at: int | None = None,
+        context_overflow: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retryable = retryable
-        self.body = {"error": {"message": message}}
+        self.context_overflow = context_overflow
+        self.body: dict[str, Any] = {"error": {"message": message}}
+        if resets_at is not None:
+            self.body["resets_at"] = resets_at
 
 
 class TurnCancelled(RuntimeError):
     """The caller cancelled the turn (Hermes interrupt or closed stream)."""
+
+
+class SlotCapacityCancelled(TurnCancelled):
+    """Cancelled while waiting for a free turn slot behind a full ``max_concurrent`` cap."""
+
+    def __init__(self, running: int, limit: int) -> None:
+        self.running = running
+        self.limit = limit
+        super().__init__(
+            f"Mistral Vibe turn cancelled while waiting for a free turn slot ({running} running, "
+            f"max_concurrent={limit}). Raise HERMES_VIBE_MAX_CONCURRENT (or the max_concurrent plugin setting) "
+            "to run more at once."
+        )
 
 
 class VibeStalled(TimeoutError):
@@ -63,6 +88,8 @@ class TurnRequest:
     require_tool: bool = False
     on_text: Callable[[str], None] | None = None
     on_reasoning: Callable[[str], None] | None = None
+    #: Fired whenever real model progress arrives (text, thinking, tool call), for stream heartbeats.
+    on_progress: Callable[[], None] | None = None
     cancel: threading.Event = field(default_factory=threading.Event)
     #: Maps a call of one of Vibe's own tools (name, ACP rawInput) to a Hermes call (name, arguments
     #: JSON), or None when Hermes has no equivalent. See ``native.translate``.
@@ -148,16 +175,63 @@ def model_matches(session: Mapping[str, Any] | None, requested: str) -> bool:
 # ── errors ───────────────────────────────────────────────────
 _AUTH_MARKERS = ("api key", "unauthorized", "authentication", "not signed in", "sign in", "401")
 _RATE_MARKERS = ("rate limit", "rate-limit", "429", "too many requests", "quota", "capacity exceeded")
+_CONTEXT_MARKERS = (
+    "context length", "context_length", "context window", "prompt is too long", "prompt too long",
+    "maximum context", "too many tokens", "token limit exceeded", "input is too long",
+)
+_OVERLOAD_MARKERS = ("overloaded", "529", "503", "service unavailable", "bad gateway", "502", "504", "gateway timeout")
+_TRANSPORT_MARKERS: tuple[tuple[str, str], ...] = (
+    ("connection reset", "connection reset"),
+    ("connectionreseterror", "connection reset"),
+    ("broken pipe", "connection reset"),
+    ("connection refused", "connection refused"),
+    ("network is unreachable", "network is unreachable"),
+    ("enetunreach", "network is unreachable"),
+    ("no route to host", "no route to host"),
+    ("ehostunreach", "no route to host"),
+    ("getaddrinfo", "getaddrinfo failed"),
+    ("gaierror", "getaddrinfo failed"),
+    ("name or service not known", "getaddrinfo failed"),
+    ("temporary failure in name resolution", "getaddrinfo failed"),
+    ("remoteprotocolerror", "response ended prematurely"),
+    ("incompleteread", "response ended prematurely"),
+    ("unexpected eof", "response ended prematurely"),
+    ("premature", "response ended prematurely"),
+    ("timed out", "timed out"),
+    ("readtimeout", "timed out"),
+    ("connecttimeout", "timed out"),
+)
+
+
+def _extract_reset_epoch(data: Any) -> int | None:
+    if not isinstance(data, Mapping):
+        return None
+    for key in ("resets_at", "resetsAt", "reset_at", "retry_after_epoch"):
+        raw = data.get(key)
+        if not isinstance(raw, bool) and isinstance(raw, (int, float)) and math.isfinite(raw) and raw > 0:
+            return round(raw / 1000 if raw > 1e11 else raw)
+    return None
 
 
 def classify_acp_error(exc: AcpError) -> VibeTurnError:
-    message = exc.message or str(exc)
+    message = redact_secrets(exc.message or str(exc))
     lower = message.lower()
     if exc.code == ACP_AUTH_REQUIRED or any(marker in lower for marker in _AUTH_MARKERS):
         return VibeTurnError(f"Mistral Vibe rejected its sign-in: {message} {LOGIN_HINT}", status_code=401,
                              retryable=False)
     if any(marker in lower for marker in _RATE_MARKERS):
-        return VibeTurnError(f"Mistral Vibe usage limit: {message}", status_code=429)
+        return VibeTurnError(f"Mistral Vibe usage limit: {message}", status_code=429,
+                             resets_at=_extract_reset_epoch(exc.data))
+    if any(marker in lower for marker in _CONTEXT_MARKERS):
+        return VibeTurnError(f"Mistral Vibe context length exceeded: {message}", status_code=400,
+                             retryable=False, context_overflow=True)
+    for marker, phrase in _TRANSPORT_MARKERS:
+        if marker in lower:
+            suffix = "" if phrase in lower else f" [{phrase}]"
+            return VibeTurnError(f"Mistral Vibe upstream connection error: {message}{suffix}", status_code=503,
+                                 retryable=True)
+    if any(marker in lower for marker in _OVERLOAD_MARKERS):
+        return VibeTurnError(f"Mistral Vibe temporarily unavailable: {message}", status_code=503, retryable=True)
     if exc.code in (-32602, -32600):
         return VibeTurnError(f"Mistral Vibe refused the request: {message}", status_code=400, retryable=False)
     return VibeTurnError(f"Mistral Vibe error: {message}", status_code=502)
@@ -195,18 +269,28 @@ def thinking_facts(session: Mapping[str, Any] | None) -> tuple[str, list[str]]:
 SESSION_MAX_TURNS = "1"
 
 
-def _new_session(conn: VibeConnection, cwd: str, timeout: float) -> dict[str, Any]:
+def _cancel_error() -> TurnCancelled:
+    return TurnCancelled("Mistral Vibe turn cancelled")
+
+
+def _new_session(conn: VibeConnection, cwd: str, timeout: float,
+                 *, cancel: threading.Event | None = None) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     try:
-        session = conn.request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=timeout) or {}
+        session = conn.request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=timeout,
+                               cancel=cancel, on_cancel=_cancel_error) or {}
     except AcpError as exc:
         raise classify_acp_error(exc) from exc
     session_id = str(session.get("sessionId") or "").strip()
     if not session_id:
         raise VibeTurnError("Mistral Vibe did not return a session id.")
     try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Timed out configuring Mistral Vibe session")
         conn.request("session/set_config_option", {"sessionId": session_id, "configId": "max_turns",
-                                                   "value": SESSION_MAX_TURNS}, timeout=max(0, deadline - time.monotonic()))
+                                                   "value": SESSION_MAX_TURNS}, timeout=remaining,
+                     cancel=cancel, on_cancel=_cancel_error)
         session["_hermes_max_turns"] = True
     except AcpError as exc:  # an older Vibe: the turn is cut short by cancelling it instead
         logger.debug("Vibe session has no max_turns setting: %s", exc)
@@ -233,12 +317,15 @@ def refill_spare(conn: VibeConnection, cwd: str) -> None:
     threading.Thread(target=work, name="vibe-acp-spare", daemon=True).start()
 
 
-def open_session(conn: VibeConnection, cwd: str, timeout: float, *, spare: bool = True) -> dict[str, Any]:
+def open_session(conn: VibeConnection, cwd: str, timeout: float, *, spare: bool = True,
+                 cancel: threading.Event | None = None) -> dict[str, Any]:
     """A fresh session on ``conn``: the spare one when ready, else a new one. ``spare`` also
     prepares the next."""
+    if cancel is not None and cancel.is_set():
+        raise _cancel_error()
     session = conn.take_spare(cwd, SPARE_MAX_AGE) if spare else None
     if session is None:
-        session = _new_session(conn, cwd, timeout)
+        session = _new_session(conn, cwd, timeout, cancel=cancel)
     if spare:
         refill_spare(conn, cwd)
     return session
@@ -265,7 +352,13 @@ def run_turn(conn: VibeConnection, req: TurnRequest) -> TurnResult:
     if req.cancel.is_set():
         raise TurnCancelled("Mistral Vibe turn cancelled")
     started = time.monotonic()
-    session = open_session(conn, req.cwd, left(CONTROL_TIMEOUT))
+    try:
+        session = open_session(conn, req.cwd, left(CONTROL_TIMEOUT), cancel=req.cancel)
+    except ConnectionLost as exc:
+        # Mark that the warm connection died before any prompt was transmitted, so the client can
+        # transparently recover on a fresh process without risking duplicate inference.
+        exc.before_prompt = True  # type: ignore[attr-defined]
+        raise
     session_id = str(session["sessionId"])
     opened = time.monotonic() - started
     if req.on_session is not None:
@@ -311,6 +404,12 @@ def run_turn(conn: VibeConnection, req: TurnRequest) -> TurnResult:
                 # Only model output counts as life: Vibe also sends bookkeeping updates (usage,
                 # session info, commands) while the model API call hangs.
                 state["activity"] = time.monotonic()
+                if req.on_progress is not None and (
+                    kind in ("tool_call", "tool_call_update", "plan")
+                    or (kind == "agent_message_chunk" and req.on_text is None)
+                    or (kind == "agent_thought_chunk" and req.on_reasoning is None)
+                ):
+                    req.on_progress()
             if kind in ("agent_message_chunk", "agent_thought_chunk", "tool_call") and not state["first_output"]:
                 state["first_output"] = state["activity"]
             if kind in ("agent_message_chunk", "agent_thought_chunk"):
